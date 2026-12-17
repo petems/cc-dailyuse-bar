@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -25,29 +24,112 @@ func newTestUsageService() *UsageService {
 	return NewUsageService(config)
 }
 
-// waitForStableGoroutineCount polls runtime.NumGoroutine() until it returns
-// the same value across `stableFor` consecutive samples (10ms apart) or
-// `timeout` elapses, then returns that value. Used to capture a clean
-// "idle" baseline that isn't polluted by goroutines from earlier tests
-// still in the process of exiting.
-func waitForStableGoroutineCount(t *testing.T, stableFor, timeout time.Duration) int {
+// manualTicker is a tickerFactory whose channels are driven by the test.
+// Channels are recorded per requested duration so polling (seconds) and the
+// reset monitor (resetCheckInterval) can be told apart.
+type manualTicker struct {
+	mu    sync.Mutex
+	chans map[time.Duration][]chan time.Time
+}
+
+func newManualTicker() *manualTicker {
+	return &manualTicker{chans: map[time.Duration][]chan time.Time{}}
+}
+
+func (m *manualTicker) factory(d time.Duration) (<-chan time.Time, func()) {
+	c := make(chan time.Time)
+	m.mu.Lock()
+	m.chans[d] = append(m.chans[d], c)
+	m.mu.Unlock()
+	return c, func() {}
+}
+
+// channel returns the i-th ticker channel created for duration d.
+func (m *manualTicker) channel(t *testing.T, d time.Duration, i int) chan time.Time {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	last := runtime.NumGoroutine()
-	stableSince := time.Now()
-	for time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-		now := runtime.NumGoroutine()
-		if now != last {
-			last = now
-			stableSince = time.Now()
-			continue
-		}
-		if time.Since(stableSince) >= stableFor {
-			return last
-		}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	require.Greater(t, len(m.chans[d]), i, "ticker %d for %s was never created", i, d)
+	return m.chans[d][i]
+}
+
+// tick sends one tick and reports whether a live loop received it.
+func tick(c chan time.Time) bool {
+	select {
+	case c <- time.Now():
+		return true
+	case <-time.After(200 * time.Millisecond):
+		return false
 	}
-	return last
+}
+
+// fakeClock is a concurrency-safe settable clock.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+// callRecorder counts callback invocations safely.
+type callRecorder struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (r *callRecorder) cb(_ *models.UsageState) {
+	r.mu.Lock()
+	r.n++
+	r.mu.Unlock()
+}
+
+func (r *callRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.n
+}
+
+// newLifecycleTestService returns a service wired to a manual ticker and fake
+// clock, with ccusage pointed at a path that doesn't exist so nothing shells
+// out to a real binary.
+func newLifecycleTestService(t *testing.T) (*UsageService, *manualTicker, *fakeClock) {
+	t.Helper()
+	service := newTestUsageService()
+	service.ccusagePath = filepath.Join(t.TempDir(), "no-such-ccusage")
+	ticker := newManualTicker()
+	clock := &fakeClock{now: time.Date(2026, 12, 17, 23, 59, 0, 0, time.Local)}
+	service.newTicker = ticker.factory
+	service.now = clock.Now
+	service.pollRefresh = func(int) (*models.UsageState, error) {
+		return models.NewUsageState(), nil
+	}
+	t.Cleanup(func() {
+		service.StopPolling()
+		service.StopDailyResetMonitor()
+	})
+	return service, ticker, clock
+}
+
+func (us *UsageService) dailyCountForTest() int {
+	us.mutex.RLock()
+	defer us.mutex.RUnlock()
+	return us.state.DailyCount
+}
+
+func (us *UsageService) setDailyCountForTest(n int) {
+	us.mutex.Lock()
+	us.state.DailyCount = n
+	us.mutex.Unlock()
 }
 
 func TestNewUsageService(t *testing.T) {
@@ -377,7 +459,7 @@ func TestUsageService_StartPolling_ValidInterval(t *testing.T) {
 	require.NoError(t, err)
 
 	// Verify ticker is set
-	assert.NotNil(t, service.ticker)
+	assert.NotNil(t, service.stopPollTicker)
 	assert.NotNil(t, service.updateCallback)
 
 	// Wait a bit for callback to be called
@@ -387,7 +469,7 @@ func TestUsageService_StartPolling_ValidInterval(t *testing.T) {
 	service.StopPolling()
 
 	// Verify ticker is cleared
-	assert.Nil(t, service.ticker)
+	assert.Nil(t, service.stopPollTicker)
 }
 
 func TestUsageService_StopPolling(t *testing.T) {
@@ -404,7 +486,7 @@ func TestUsageService_StopPolling(t *testing.T) {
 	service.StopPolling()
 
 	// Verify ticker is cleared
-	assert.Nil(t, service.ticker)
+	assert.Nil(t, service.stopPollTicker)
 }
 
 func TestUsageService_StartDailyResetMonitor(t *testing.T) {
@@ -515,65 +597,173 @@ func TestUsageService_StopPollingTwice(t *testing.T) {
 // TestUsageService_StartPollingDoesNotStopResetMonitor guards the bug where
 // StartPolling internally called StopPolling, and StopPolling closed both the
 // polling and reset channels — so restarting polling silently killed the
-// midnight monitor. Now StopPolling only touches the polling channel.
+// midnight monitor. Asserts observable behaviour: after a polling restart, a
+// day rollover still resets the counters and publishes to the new callback.
 func TestUsageService_StartPollingDoesNotStopResetMonitor(t *testing.T) {
-	service := newTestUsageService()
-	service.StopPolling()
-	service.StopDailyResetMonitor()
+	service, ticker, clock := newLifecycleTestService(t)
 
-	baseline := waitForStableGoroutineCount(t, 100*time.Millisecond, 1*time.Second)
 	service.StartDailyResetMonitor()
-	defer service.StopDailyResetMonitor()
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() > baseline },
-		500*time.Millisecond, 10*time.Millisecond,
-		"reset monitor goroutine should be running")
-	withResetMonitor := runtime.NumGoroutine()
+	first := &callRecorder{}
+	second := &callRecorder{}
+	require.NoError(t, service.StartPolling(1, first.cb))
+	require.NoError(t, service.StartPolling(1, second.cb)) // restart
 
-	// Now (re)start polling. The reset monitor must survive.
-	require.NoError(t, service.StartPolling(1, nil))
-	defer service.StopPolling()
+	service.setDailyCountForTest(100)
+	clock.Advance(2 * time.Minute) // crosses midnight
+	require.True(t, tick(ticker.channel(t, resetCheckInterval, 0)),
+		"reset monitor should still be running after a polling restart")
 
-	// Allow polling goroutine to spin up; we expect at least the reset monitor
-	// goroutine count to be retained, plus the new polling goroutine.
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() >= withResetMonitor+1 },
-		500*time.Millisecond, 10*time.Millisecond,
-		"polling restart should not have killed the reset monitor goroutine")
+	require.Eventually(t, func() bool { return second.count() == 1 },
+		time.Second, 5*time.Millisecond, "reset should publish to the current callback")
+	assert.Equal(t, 0, service.dailyCountForTest(), "reset should clear the daily count")
+	assert.Equal(t, 0, first.count(), "retired callback must not receive the reset")
 }
 
-// TestUsageService_DailyResetRestart verifies the daily reset monitor can be
-// stopped and restarted without deadlocking, and that the second start
-// actually launches a live goroutine. The dailyResetLoop has no externally
-// observable signal short of midnight, so liveness is asserted via the
-// runtime goroutine count rising above the idle baseline after a stop and
-// restart cycle — with a sleep after stop to let the first goroutine retire,
-// so the post-restart count would equal the idle baseline if the second
-// goroutine had observed a closed channel and exited immediately.
+// TestUsageService_DailyResetRestart verifies the reset monitor can be
+// stopped and restarted, that the restarted loop is live (it resets on a day
+// rollover), and that the stopped loop does nothing.
 func TestUsageService_DailyResetRestart(t *testing.T) {
-	service := newTestUsageService()
+	service, ticker, clock := newLifecycleTestService(t)
+	rec := &callRecorder{}
+	require.NoError(t, service.StartPolling(1, rec.cb))
+
+	service.StartDailyResetMonitor()
+	service.StopDailyResetMonitor()
+
+	// A tick that reaches the stopped loop (or nobody) must not reset.
+	service.setDailyCountForTest(100)
+	clock.Advance(2 * time.Minute)
+	tick(ticker.channel(t, resetCheckInterval, 0))
+	assert.Equal(t, 100, service.dailyCountForTest(), "stopped monitor must not reset")
+	assert.Equal(t, 0, rec.count(), "stopped monitor must not publish")
+
+	// The restarted loop captures the current day at start, so roll over again.
+	service.StartDailyResetMonitor()
+	clock.Advance(24 * time.Hour)
+	require.True(t, tick(ticker.channel(t, resetCheckInterval, 1)),
+		"restarted monitor should be receiving ticks")
+	require.Eventually(t, func() bool { return rec.count() == 1 },
+		time.Second, 5*time.Millisecond, "restarted monitor should publish the reset")
+	assert.Equal(t, 0, service.dailyCountForTest())
+}
+
+// blockingRefresh returns a pollRefresh seam that signals when it starts and
+// blocks until release is closed — simulating a slow ccusage call that is
+// in progress when the poller is stopped or replaced.
+func blockingRefresh(entered chan<- struct{}, release <-chan struct{}) func(int) (*models.UsageState, error) {
+	var once sync.Once
+	return func(int) (*models.UsageState, error) {
+		blocked := false
+		once.Do(func() { blocked = true })
+		if blocked {
+			entered <- struct{}{}
+			<-release
+		}
+		return models.NewUsageState(), nil
+	}
+}
+
+// TestUsageService_RetiredPollerCannotPublishAfterStop: a refresh in progress
+// when StopPolling runs must not reach the callback once it completes.
+func TestUsageService_RetiredPollerCannotPublishAfterStop(t *testing.T) {
+	service, ticker, _ := newLifecycleTestService(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	service.pollRefresh = blockingRefresh(entered, release)
+
+	rec := &callRecorder{}
+	require.NoError(t, service.StartPolling(1, rec.cb))
+	require.True(t, tick(ticker.channel(t, time.Second, 0)))
+	<-entered
+
 	service.StopPolling()
-	service.StopDailyResetMonitor()
+	close(release)
 
-	// Earlier tests can leave goroutines mid-exit; wait for the runtime to
-	// settle before sampling idle, otherwise idle is inflated by zombies that
-	// then retire mid-test and make our delta assertions look like regressions.
-	idle := waitForStableGoroutineCount(t, 100*time.Millisecond, 1*time.Second)
+	assert.Never(t, func() bool { return rec.count() > 0 },
+		200*time.Millisecond, 5*time.Millisecond,
+		"stopped poller published a result after StopPolling returned")
+}
 
-	service.StartDailyResetMonitor()
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() > idle },
-		500*time.Millisecond, 10*time.Millisecond,
-		"first StartDailyResetMonitor should add a goroutine")
+// TestUsageService_RetiredPollerCannotPublishToReplacement: a refresh in
+// progress when StartPolling replaces the run must reach neither the old nor
+// the new callback; the new run still works.
+func TestUsageService_RetiredPollerCannotPublishToReplacement(t *testing.T) {
+	service, ticker, _ := newLifecycleTestService(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	service.pollRefresh = blockingRefresh(entered, release)
 
-	service.StopDailyResetMonitor()
-	// Give the first goroutine time to actually exit before we restart, so any
-	// elevated goroutine count after the second start is attributable to the
-	// second goroutine alone.
-	time.Sleep(150 * time.Millisecond)
+	oldRec := &callRecorder{}
+	newRec := &callRecorder{}
+	require.NoError(t, service.StartPolling(1, oldRec.cb))
+	require.True(t, tick(ticker.channel(t, time.Second, 0)))
+	<-entered
 
-	service.StartDailyResetMonitor()
-	defer service.StopDailyResetMonitor()
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() > idle },
-		500*time.Millisecond, 10*time.Millisecond,
-		"after stop+restart, goroutine count must exceed idle — proves the restarted loop didn't observe a closed channel and exit immediately")
+	require.NoError(t, service.StartPolling(1, newRec.cb))
+	close(release)
+
+	assert.Never(t, func() bool { return oldRec.count()+newRec.count() > 0 },
+		200*time.Millisecond, 5*time.Millisecond,
+		"retired poller published after being replaced")
+
+	require.True(t, tick(ticker.channel(t, time.Second, 1)))
+	require.Eventually(t, func() bool { return newRec.count() == 1 },
+		time.Second, 5*time.Millisecond, "replacement poller should publish")
+	assert.Equal(t, 0, oldRec.count())
+}
+
+// TestUsageService_StopPollingWaitsForInFlightCallback: StopPolling must not
+// return while a callback is still running (within the drain timeout).
+func TestUsageService_StopPollingWaitsForInFlightCallback(t *testing.T) {
+	service, ticker, _ := newLifecycleTestService(t)
+	inCallback := make(chan struct{})
+	release := make(chan struct{})
+	require.NoError(t, service.StartPolling(1, func(*models.UsageState) {
+		close(inCallback)
+		<-release
+	}))
+	require.True(t, tick(ticker.channel(t, time.Second, 0)))
+	<-inCallback
+
+	stopped := make(chan struct{})
+	go func() {
+		service.StopPolling()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		t.Fatal("StopPolling returned while the callback was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("StopPolling did not return after the callback finished")
+	}
+}
+
+// TestUsageService_StopPollingDrainIsBounded: a callback that never returns
+// (e.g. blocked on the main thread that is itself running onExit) must not
+// hang StopPolling past callbackDrainTimeout.
+func TestUsageService_StopPollingDrainIsBounded(t *testing.T) {
+	service, ticker, _ := newLifecycleTestService(t)
+	service.callbackDrainTimeout = 50 * time.Millisecond
+	inCallback := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	require.NoError(t, service.StartPolling(1, func(*models.UsageState) {
+		close(inCallback)
+		<-release
+	}))
+	require.True(t, tick(ticker.channel(t, time.Second, 0)))
+	<-inCallback
+
+	start := time.Now()
+	service.StopPolling()
+	assert.Less(t, time.Since(start), time.Second, "drain should give up after the timeout")
 }
 
 func TestUsageService_UpdateWithRetry_NotAvailable(t *testing.T) {
