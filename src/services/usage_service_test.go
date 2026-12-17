@@ -852,7 +852,7 @@ func TestUsageService_NoDataForTodayNotOverwritten(t *testing.T) {
 	service.ccusagePath = scriptPath
 
 	state, err := service.updateWithRetry(1)
-	require.Error(t, err) // signals "no data for today"
+	require.NoError(t, err) // no data for today is a valid $0.00 state, not a failure
 
 	assert.True(t, state.IsAvailable)
 	assert.Equal(t, models.Green, state.Status)
@@ -964,11 +964,17 @@ echo '` + string(jsonData) + `'`
 
 	state, err := service.updateWithRetry(1)
 
-	require.Error(t, err)
+	require.NoError(t, err)
 	assert.True(t, state.IsAvailable)
 	assert.Equal(t, 0, state.DailyCount)
 	assert.Equal(t, 0.0, state.DailyCost)
 	assert.Equal(t, models.Green, state.Status)
+
+	// The cached read path must agree with the fresh one.
+	cached, err := service.GetDailyUsage()
+	require.NoError(t, err)
+	assert.True(t, cached.IsAvailable)
+	assert.Equal(t, models.Green, cached.Status)
 }
 
 func TestUsageService_UpdateWithRetry_ZeroValues(t *testing.T) {
@@ -1149,8 +1155,7 @@ echo '` + string(jsonData) + `'`
 	state, err := service.UpdateUsage()
 
 	// Assert - Should show $0.00 for no data today, not Unknown
-	assert.Error(t, err) // Should return error indicating no data for today
-	assert.Contains(t, err.Error(), "no data for today")
+	require.NoError(t, err) // ccusage worked; no usage today is not a failure
 	assert.Equal(t, 0, state.DailyCount)
 	assert.Equal(t, 0.0, state.DailyCost)
 	assert.True(t, state.IsAvailable)                // ccusage works, just no data for today

@@ -388,8 +388,11 @@ func (us *UsageService) performUpdateLocked(maxRetries int) (*models.UsageState,
 				"today":          today,
 				"availableDates": availableDates(response.Daily),
 			})
+			// Not an error: ccusage ran fine and today simply has no usage yet
+			// (normal at the start of each day). Returning an error here made
+			// callers that check err first show "CC Error" and fail doctor.
 			us.setNoDataForTodayLocked()
-			return us.getStateCopyLocked(), lib.WrapError(errors.New("no data for today"), lib.ErrCodeCCUsage, "ccusage has no data for today")
+			return us.getStateCopyLocked(), nil
 		}
 
 		if ccusageOutput.TotalCost == 0 && ccusageOutput.TotalTokens == 0 {
