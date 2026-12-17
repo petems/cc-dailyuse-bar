@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -143,11 +144,30 @@ func (tr *Runner) updateStatus() {
 			"error": err.Error(),
 		})
 		systray.SetTitle("CC Error")
-		tr.updateMenuItems([]string{"❌ Failed to fetch data"})
+		tr.updateMenuItems([]string{failureMenuText(err)})
 		return
 	}
 
 	tr.updateUIFromState(usage)
+}
+
+// maxMenuErrorLength keeps the error menu item readable in the macOS menu bar.
+const maxMenuErrorLength = 80
+
+// failureMenuText builds the menu line for a failed update. When ccusage ran
+// but exited non-zero, it shows the child's stderr (for example
+// "env: node: No such file or directory") so the cause is visible without
+// digging through logs.
+func failureMenuText(err error) string {
+	var cmdErr *services.CommandError
+	if !errors.As(err, &cmdErr) {
+		return "❌ Failed to fetch data"
+	}
+	detail := []rune(cmdErr.Detail())
+	if len(detail) > maxMenuErrorLength {
+		detail = append(detail[:maxMenuErrorLength-1], '…')
+	}
+	return "❌ ccusage failed: " + string(detail)
 }
 
 func (tr *Runner) updateMenuItems(info []string) {

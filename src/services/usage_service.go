@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
+	"os"
 	"sync"
 	"time"
 
@@ -433,8 +433,10 @@ func (us *UsageService) executeCCUsage() ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), us.cmdTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, resolvedPath, "daily", "--json")
-	output, err := cmd.Output()
+	// Pass an augmented PATH so npm/Homebrew-installed ccusage (a Node script
+	// with `#!/usr/bin/env node`) can find node when the app was launched by
+	// LaunchServices with PATH=/usr/bin:/bin:/usr/sbin:/sbin.
+	output, err := runCCUsage(ctx, resolvedPath, os.Environ())
 	if err != nil {
 		// When the context deadline fires, Go kills the child with SIGKILL and
 		// surfaces a generic "signal: killed". Translate it so users see what

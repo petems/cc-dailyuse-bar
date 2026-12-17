@@ -1,0 +1,136 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// LaunchServicesPath is the minimal PATH macOS LaunchServices hands to .app
+// bundles started from Finder, Spotlight or Login Items.
+const LaunchServicesPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+// CommandError is returned when the ccusage process starts but fails. It
+// keeps the child's stderr so the tray can show the real cause (for example
+// "env: node: No such file or directory") instead of a generic failure.
+type CommandError struct {
+	Err    error
+	Stderr string
+}
+
+func (e *CommandError) Error() string {
+	if e.Stderr == "" {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("%v: %s", e.Err, e.Stderr)
+}
+
+func (e *CommandError) Unwrap() error { return e.Err }
+
+// Detail returns a short, single-line description suitable for a menu item:
+// the first line of stderr when present, otherwise the underlying error.
+func (e *CommandError) Detail() string {
+	if line := firstLine(e.Stderr); line != "" {
+		return line
+	}
+	return e.Err.Error()
+}
+
+// ccusageCommandEnv returns base with PATH augmented so that script shebangs
+// such as `#!/usr/bin/env node` work under a stripped PATH. The resolved
+// binary's directory goes first (npm/Homebrew install node alongside it),
+// followed by the Homebrew dirs on macOS, then the inherited PATH entries.
+// Duplicates are removed, keeping the first occurrence.
+func ccusageCommandEnv(resolvedPath string, base []string) []string {
+	var extra []string
+	if dir := filepath.Dir(resolvedPath); filepath.IsAbs(dir) {
+		extra = append(extra, dir)
+	}
+	if runtime.GOOS == "darwin" {
+		extra = append(extra, homebrewFallbackDirs...)
+	}
+
+	env := make([]string, 0, len(base)+1)
+	inherited := ""
+	for _, kv := range base {
+		key, value, _ := strings.Cut(kv, "=")
+		if isPathKey(key) {
+			inherited = value
+			continue
+		}
+		env = append(env, kv)
+	}
+
+	sep := string(os.PathListSeparator)
+	seen := make(map[string]bool)
+	var dirs []string
+	for _, d := range append(extra, strings.Split(inherited, sep)...) {
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		dirs = append(dirs, d)
+	}
+
+	return append(env, "PATH="+strings.Join(dirs, sep))
+}
+
+func isPathKey(key string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(key, "PATH")
+	}
+	return key == "PATH"
+}
+
+// runCCUsage executes `ccusage daily --json` at resolvedPath with an
+// environment derived from baseEnv (see ccusageCommandEnv).
+func runCCUsage(ctx context.Context, resolvedPath string, baseEnv []string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, resolvedPath, "daily", "--json")
+	cmd.Env = ccusageCommandEnv(resolvedPath, baseEnv)
+	output, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return output, &CommandError{Err: err, Stderr: strings.TrimSpace(string(exitErr.Stderr))}
+		}
+		return output, err
+	}
+	return output, nil
+}
+
+// ProbeCCUsage runs ccusage the same way the tray does, but with PATH in the
+// inherited environment replaced by pathValue. `doctor` uses it with
+// LaunchServicesPath to reproduce what the app sees when launched from
+// /Applications.
+func ProbeCCUsage(resolvedPath, pathValue string, timeout time.Duration) error {
+	base := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if key, _, _ := strings.Cut(kv, "="); isPathKey(key) {
+			continue
+		}
+		base = append(base, kv)
+	}
+	base = append(base, "PATH="+pathValue)
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, err := runCCUsage(ctx, resolvedPath, base)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("ccusage timed out after %s", timeout)
+	}
+	return err
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}

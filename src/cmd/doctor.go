@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -64,7 +65,27 @@ var doctorCmd = &cobra.Command{
 			hasWarnings = true
 		}
 
-		// 3. Connectivity Check (One-shot poll)
+		// 3. LaunchServices Check (macOS only) — doctor runs from a shell with
+		// the user's full PATH, but an .app launched from /Applications gets
+		// PATH=/usr/bin:/bin:/usr/sbin:/sbin. Re-run ccusage under that PATH
+		// so problems like `env: node: No such file or directory` show here.
+		if runtime.GOOS == "darwin" {
+			timeout := time.Duration(config.CmdTimeout) * time.Second
+			if probeErr := services.ProbeCCUsage(path, services.LaunchServicesPath, timeout); probeErr != nil {
+				fmt.Fprintf(cmd.OutOrStdout(),
+					"App launch: WARNING — ccusage fails under the minimal PATH macOS gives .app bundles (%s):\n"+
+						"        %v\n"+
+						"        The menu bar app will show 'CC Error' when launched from /Applications.\n"+
+						"        Make sure 'node' is in the same directory as ccusage or in /opt/homebrew/bin or /usr/local/bin,\n"+
+						"        or set the launchd user PATH: sudo launchctl config user path \"<dir-with-node>:%s\"\n",
+					services.LaunchServicesPath, probeErr, services.LaunchServicesPath)
+				hasWarnings = true
+			} else {
+				fmt.Fprintln(cmd.OutOrStdout(), "App launch: OK (ccusage runs under the minimal .app PATH)")
+			}
+		}
+
+		// 4. Connectivity Check (One-shot poll)
 		fmt.Fprintf(cmd.OutOrStdout(), "Connectivity: Testing API connection (timeout: %ds)...\n", config.CmdTimeout)
 		usageService := services.NewUsageService(config)
 
