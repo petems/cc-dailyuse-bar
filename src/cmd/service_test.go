@@ -38,7 +38,7 @@ func TestRenderLaunchAgent_SubstitutesTokens(t *testing.T) {
 func TestResolveBinPath_OverrideTakesPrecedence(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "my-binary")
-	require.NoError(t, os.WriteFile(target, []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.WriteFile(target, []byte("#!/bin/sh\n"), 0o750))
 
 	got, err := resolveBinPath(target)
 	require.NoError(t, err)
@@ -54,7 +54,7 @@ func TestResolveBinPath_OverrideMakesAbsolute(t *testing.T) {
 func TestResolveBinPath_DefaultResolvesSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real-binary")
-	require.NoError(t, os.WriteFile(real, []byte{}, 0o755))
+	require.NoError(t, os.WriteFile(real, []byte{}, 0o750))
 	link := filepath.Join(dir, "symlink-to-binary")
 	require.NoError(t, os.Symlink(real, link))
 
@@ -137,11 +137,11 @@ func TestRunServiceUninstall_RemovesPlistAndKeepsLogs(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	plistPath := filepath.Join(home, "Library", "LaunchAgents", "com.cc-dailyuse-bar.plist")
-	require.NoError(t, os.MkdirAll(filepath.Dir(plistPath), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(plistPath), 0o750))
 	require.NoError(t, os.WriteFile(plistPath, []byte("seed"), 0o644))
 
 	logs := filepath.Join(home, "Library", "Logs", "cc-dailyuse-bar")
-	require.NoError(t, os.MkdirAll(logs, 0o755))
+	require.NoError(t, os.MkdirAll(logs, 0o750))
 	logFile := filepath.Join(logs, "stdout.log")
 	require.NoError(t, os.WriteFile(logFile, []byte("hi"), 0o644))
 
@@ -174,7 +174,7 @@ func TestRunServiceUninstall_PurgeLogs(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	logs := filepath.Join(home, "Library", "Logs", "cc-dailyuse-bar")
-	require.NoError(t, os.MkdirAll(logs, 0o755))
+	require.NoError(t, os.MkdirAll(logs, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(logs, "stdout.log"), []byte("hi"), 0o644))
 
 	prev := execLaunchctl
@@ -225,7 +225,7 @@ func TestRunServiceStatus_LoadedReportsLaunchctlOutput(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	plistPath := filepath.Join(home, "Library", "LaunchAgents", "com.cc-dailyuse-bar.plist")
-	require.NoError(t, os.MkdirAll(filepath.Dir(plistPath), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(plistPath), 0o750))
 	require.NoError(t, os.WriteFile(plistPath, []byte("seed"), 0o644))
 
 	prev := execLaunchctl
