@@ -87,7 +87,7 @@ type callRecorder struct {
 	n  int
 }
 
-func (r *callRecorder) cb(_ *models.UsageState) {
+func (r *callRecorder) cb(_ *models.UsageState, _ error) {
 	r.mu.Lock()
 	r.n++
 	r.mu.Unlock()
@@ -450,7 +450,7 @@ func TestUsageService_StartPolling_ValidInterval(t *testing.T) {
 	// Ensure clean state
 	service.StopPolling()
 
-	callback := func(state *models.UsageState) {
+	callback := func(state *models.UsageState, err error) {
 		// Callback executed
 	}
 
@@ -541,10 +541,10 @@ func TestUsageService_PollingRestart(t *testing.T) {
 		[]byte("#!/bin/bash\necho '"+string(jsonData)+"'"), 0o755))
 	service.ccusagePath = scriptPath
 
-	makeCounter := func() (cb func(*models.UsageState), get func() int) {
+	makeCounter := func() (cb StateCallback, get func() int) {
 		var mu sync.Mutex
 		var n int
-		cb = func(_ *models.UsageState) {
+		cb = func(_ *models.UsageState, _ error) {
 			mu.Lock()
 			n++
 			mu.Unlock()
@@ -718,7 +718,7 @@ func TestUsageService_StopPollingWaitsForInFlightCallback(t *testing.T) {
 	service, ticker, _ := newLifecycleTestService(t)
 	inCallback := make(chan struct{})
 	release := make(chan struct{})
-	require.NoError(t, service.StartPolling(1, func(*models.UsageState) {
+	require.NoError(t, service.StartPolling(1, func(*models.UsageState, error) {
 		close(inCallback)
 		<-release
 	}))
@@ -754,7 +754,7 @@ func TestUsageService_StopPollingDrainIsBounded(t *testing.T) {
 	inCallback := make(chan struct{})
 	release := make(chan struct{})
 	defer close(release)
-	require.NoError(t, service.StartPolling(1, func(*models.UsageState) {
+	require.NoError(t, service.StartPolling(1, func(*models.UsageState, error) {
 		close(inCallback)
 		<-release
 	}))

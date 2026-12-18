@@ -49,7 +49,9 @@ func (e *CommandError) Detail() string {
 // Duplicates are removed, keeping the first occurrence.
 func ccusageCommandEnv(resolvedPath string, base []string) []string {
 	var extra []string
-	if dir := filepath.Dir(resolvedPath); filepath.IsAbs(dir) {
+	// Make the binary's dir absolute so a relative ccusage_path (resolved
+	// against the process cwd) still puts its sibling node on PATH.
+	if dir, err := filepath.Abs(filepath.Dir(resolvedPath)); err == nil {
 		extra = append(extra, dir)
 	}
 	if runtime.GOOS == "darwin" {
@@ -104,11 +106,17 @@ func runCCUsage(ctx context.Context, resolvedPath string, baseEnv []string) ([]b
 	return output, nil
 }
 
-// ProbeCCUsage runs ccusage the same way the tray does, but with PATH in the
-// inherited environment replaced by pathValue. `doctor` uses it with
-// LaunchServicesPath to reproduce what the app sees when launched from
-// /Applications.
-func ProbeCCUsage(resolvedPath, pathValue string, timeout time.Duration) error {
+// ProbeCCUsage simulates the app being launched with PATH=pathValue: it
+// resolves configured the way the app would under that PATH (including the
+// macOS Homebrew fallback for bare names), then runs it with the same
+// environment the tray uses. `doctor` calls it with LaunchServicesPath so it
+// catches both "ccusage not found" and "node not found" under the .app PATH.
+func ProbeCCUsage(configured, pathValue string, timeout time.Duration) error {
+	resolved, err := resolveCCUsagePathIn(configured, pathValue)
+	if err != nil {
+		return err
+	}
+
 	base := make([]string, 0, len(os.Environ())+1)
 	for _, kv := range os.Environ() {
 		if key, _, _ := strings.Cut(kv, "="); isPathKey(key) {
@@ -120,11 +128,40 @@ func ProbeCCUsage(resolvedPath, pathValue string, timeout time.Duration) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, err := runCCUsage(ctx, resolvedPath, base)
+	_, err = runCCUsage(ctx, resolved, base)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("ccusage timed out after %s", timeout)
 	}
 	return err
+}
+
+// resolveCCUsagePathIn mirrors ResolveCCUsagePath, but searches pathValue
+// instead of the current process PATH. Names containing a separator are
+// used as given, as exec.LookPath does.
+func resolveCCUsagePathIn(configured, pathValue string) (string, error) {
+	if configured == "" {
+		return "", errors.New("ccusage path is empty")
+	}
+	if strings.ContainsRune(configured, filepath.Separator) || strings.ContainsRune(configured, '/') {
+		if isExecutableFile(configured) {
+			return configured, nil
+		}
+		return "", fmt.Errorf("%q is not an executable file", configured)
+	}
+
+	dirs := filepath.SplitList(pathValue)
+	if runtime.GOOS == "darwin" {
+		dirs = append(dirs, homebrewFallbackDirs...)
+	}
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		if candidate := filepath.Join(dir, configured); isExecutableFile(candidate) {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("%q not found on PATH %s or in the Homebrew fallback dirs", configured, pathValue)
 }
 
 func firstLine(s string) string {

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"cc-dailyuse-bar/src/internal/testhelpers"
+	"cc-dailyuse-bar/src/lib"
 	"cc-dailyuse-bar/src/models"
 	"cc-dailyuse-bar/src/services"
 )
@@ -70,4 +71,14 @@ func TestFailureMenuText(t *testing.T) {
 	text := failureMenuText(long)
 	assert.True(t, strings.HasSuffix(text, "…"))
 	assert.Equal(t, maxMenuErrorLength, len([]rune(strings.TrimPrefix(text, "❌ ccusage failed: "))))
+}
+
+func TestUnavailableMenuText(t *testing.T) {
+	assert.Equal(t, "⚠️ Usage data unavailable", unavailableMenuText(nil))
+	assert.Equal(t, "⚠️ Usage data unavailable", unavailableMenuText(errors.New("ccusage is not available")))
+
+	// Polling wraps the command error in an AppError; the stderr must survive.
+	cmdErr := &services.CommandError{Err: errors.New("exit status 127"), Stderr: "env: node: No such file or directory"}
+	wrapped := lib.WrapError(cmdErr, lib.ErrCodeCCUsage, "ccusage command failed")
+	assert.Equal(t, "❌ ccusage failed: env: node: No such file or directory", unavailableMenuText(wrapped))
 }
