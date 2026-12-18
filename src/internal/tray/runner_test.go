@@ -112,6 +112,27 @@ func TestDisplayForUpdate_NoDataForToday(t *testing.T) {
 	assert.Equal(t, "💰 Daily Cost: $0.00", items[0])
 }
 
+// With yellow_threshold: 0, a day with no usage must still show green, in
+// both the service state and the tray's recomputed status.
+func TestDisplayForUpdate_NoDataForToday_ZeroYellowThreshold(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture is POSIX-only")
+	}
+	config := models.ConfigDefaults()
+	config.YellowThreshold = 0
+	config.RedThreshold = 10
+	config.CCUsagePath = writeFakeCCUsage(t,
+		`{"daily":[{"date":"2020-01-01","totalTokens":5,"totalCost":1.5}],"totals":{"totalTokens":5,"totalCost":1.5}}`)
+	runner := NewRunner(config, services.NewUsageService(config))
+
+	state, err := runner.usageService.UpdateUsage()
+	require.NoError(t, err)
+	assert.Equal(t, models.Green, state.Status)
+
+	title, _ := runner.displayForUpdate(state, err)
+	assert.Equal(t, "CC 🟢 $0.00", title)
+}
+
 func TestDisplayForUpdate_Error(t *testing.T) {
 	runner := newTestRunner()
 	title, items := runner.displayForUpdate(nil, errors.New("boom"))
