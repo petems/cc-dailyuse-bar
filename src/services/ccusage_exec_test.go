@@ -270,3 +270,44 @@ func TestProbeCCUsage_MalformedOutputFails(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "can't parse")
 }
+
+// An empty PATH component means "current directory" on POSIX. It must be
+// kept, so augmenting PATH never removes a lookup location the user had.
+func TestCCUsageCommandEnv_PreservesEmptyInheritedComponent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path layout")
+	}
+	orig := homebrewFallbackDirs
+	homebrewFallbackDirs = nil
+	t.Cleanup(func() { homebrewFallbackDirs = orig })
+
+	env := ccusageCommandEnv("/opt/x/ccusage", []string{"PATH=:/usr/bin:/bin"})
+	assert.Equal(t, ":/usr/bin:/bin:/opt/x", pathFromEnv(t, env))
+
+	// An empty or absent PATH must not gain a current-directory entry.
+	env = ccusageCommandEnv("/opt/x/ccusage", []string{"PATH="})
+	assert.Equal(t, "/opt/x", pathFromEnv(t, env))
+	env = ccusageCommandEnv("/opt/x/ccusage", nil)
+	assert.Equal(t, "/opt/x", pathFromEnv(t, env))
+}
+
+// End to end: an interpreter found only via the empty (cwd) component keeps
+// working once PATH is augmented.
+func TestRunCCUsage_EmptyComponentFindsInterpreterInCwd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shebang scripts are POSIX-only")
+	}
+	orig := homebrewFallbackDirs
+	homebrewFallbackDirs = nil
+	t.Cleanup(func() { homebrewFallbackDirs = orig })
+
+	binDir, cwd := t.TempDir(), t.TempDir()
+	ccusage := filepath.Join(binDir, "ccusage")
+	require.NoError(t, os.WriteFile(ccusage, []byte("#!/usr/bin/env ccfakenode\n"), 0o755))                         //nolint:gosec // test fixture must be executable
+	require.NoError(t, os.WriteFile(filepath.Join(cwd, "ccfakenode"), []byte("#!/bin/sh\necho from-cwd\n"), 0o755)) //nolint:gosec // test fixture must be executable
+	t.Chdir(cwd)
+
+	out, err := runCCUsage(t.Context(), ccusage, []string{"PATH=:" + LaunchServicesPath})
+	require.NoError(t, err)
+	assert.Equal(t, "from-cwd", strings.TrimSpace(string(out)))
+}

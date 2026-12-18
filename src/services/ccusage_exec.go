@@ -74,12 +74,21 @@ func ccusageCommandEnv(resolvedPath string, base []string) []string {
 	sep := string(os.PathListSeparator)
 	seen := make(map[string]bool)
 	var dirs []string
-	for _, d := range append(strings.Split(inherited, sep), extra...) {
-		if d == "" || seen[d] {
-			continue
+	// filepath.SplitList returns nothing for an empty PATH, but keeps empty
+	// components of a non-empty one. On POSIX an empty component means the
+	// current directory, so it is kept (once, like any duplicate) to leave
+	// the inherited lookup behaviour unchanged.
+	for _, d := range filepath.SplitList(inherited) {
+		if !seen[d] {
+			seen[d] = true
+			dirs = append(dirs, d)
 		}
-		seen[d] = true
-		dirs = append(dirs, d)
+	}
+	for _, d := range extra {
+		if d != "" && !seen[d] {
+			seen[d] = true
+			dirs = append(dirs, d)
+		}
 	}
 
 	return append(env, "PATH="+strings.Join(dirs, sep))
