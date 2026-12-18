@@ -104,6 +104,12 @@ func isPathKey(key string) bool {
 // runCCUsage executes `ccusage daily --json` at resolvedPath with an
 // environment derived from baseEnv (see ccusageCommandEnv).
 func runCCUsage(ctx context.Context, resolvedPath string, baseEnv []string) ([]byte, error) {
+	// Running a non-literal command is this app's purpose: resolvedPath is the
+	// user's own ccusage_path from their config file (resolved by
+	// ResolveCCUsagePath), so anyone who can change it can already run code as
+	// that user. The arguments are fixed and no shell is involved, so nothing
+	// can be injected. Reviewed audit finding; see PR #48.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, resolvedPath, "daily", "--json")
 	cmd.Env = ccusageCommandEnv(resolvedPath, baseEnv)
 	output, err := cmd.Output()
