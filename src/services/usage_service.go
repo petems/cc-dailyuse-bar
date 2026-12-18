@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,6 +74,10 @@ type UsageService struct {
 	yellowThreshold float64
 	redThreshold    float64
 	fallbackLogOnce sync.Once
+	// reportMode is the detected ccusage report command and reportKey the
+	// install it was detected for (see reportCacheKey). Guarded by mutex.
+	reportMode reportMode
+	reportKey  string
 }
 
 // NewUsageService creates a new UsageService instance
@@ -446,10 +451,25 @@ func (us *UsageService) executeCCUsage() ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), us.cmdTimeout)
 	defer cancel()
 
+	// Reuse the detected report command while the same ccusage install is in
+	// place; otherwise detect it again (one extra process on ccusage <= v18).
+	key := reportCacheKey(resolvedPath)
+	mode := reportUnknown
+	if key != "" && key == us.reportKey {
+		mode = us.reportMode
+	}
+
 	// Pass an augmented PATH so npm/Homebrew-installed ccusage (a Node script
 	// with `#!/usr/bin/env node`) can find node when the app was launched by
 	// LaunchServices with PATH=/usr/bin:/bin:/usr/sbin:/sbin.
-	output, err := runCCUsage(ctx, resolvedPath, os.Environ())
+	output, used, err := runDailyReport(ctx, resolvedPath, os.Environ(), mode)
+	if err == nil && (used != us.reportMode || key != us.reportKey) {
+		us.logger.Info("Using ccusage report command", map[string]interface{}{
+			"command": used.String(),
+			"path":    resolvedPath,
+		})
+		us.reportMode, us.reportKey = used, key
+	}
 	if err != nil {
 		// When the context deadline fires, Go kills the child with SIGKILL and
 		// surfaces a generic "signal: killed". Translate it so users see what
@@ -467,7 +487,29 @@ func (us *UsageService) executeCCUsage() ([]byte, error) {
 	return output, nil
 }
 
+// ReportCommand describes the ccusage command used for the last successful
+// report, e.g. "ccusage claude daily --json".
+func (us *UsageService) ReportCommand() string {
+	us.mutex.RLock()
+	defer us.mutex.RUnlock()
+	return us.reportMode.String()
+}
+
+// ClaudeOnlyReport reports whether the detected command is the explicit
+// Claude Code-only report (`ccusage claude daily`).
+func (us *UsageService) ClaudeOnlyReport() bool {
+	us.mutex.RLock()
+	defer us.mutex.RUnlock()
+	return us.reportMode == reportClaudeDaily
+}
+
 func parseCCUsageResponse(output []byte) (*CCUsageResponse, error) {
+	// ccusage prints a bare [] when it has no usage data at all (e.g. v17
+	// `daily` and v19 `claude daily`). That is a valid "no usage" report.
+	if strings.TrimSpace(string(output)) == "[]" {
+		return &CCUsageResponse{Daily: []CCUsageOutput{}}, nil
+	}
+
 	var response CCUsageResponse
 	if err := json.Unmarshal(output, &response); err != nil {
 		return nil, err

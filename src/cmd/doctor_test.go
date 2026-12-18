@@ -133,3 +133,39 @@ echo '{"daily":[{"date":"2020-01-01","totalTokens":5,"totalCost":1.5}],"totals":
 	assert.Contains(t, out.String(), "no usage recorded today yet")
 	assert.Contains(t, out.String(), "All checks passed!")
 }
+
+// doctor reports which ccusage command it used, so users on ccusage v19+
+// can see the Claude Code-only report is in use (issue #51).
+func TestDoctorCmd_ReportsClaudeOnlyCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture is POSIX-only")
+	}
+
+	tmpDir := t.TempDir()
+	binPath := filepath.Join(tmpDir, "ccusage")
+	script := `#!/bin/sh
+if [ "$1" = "claude" ]; then
+  echo '{"daily":[{"date":"2020-01-01","totalTokens":5,"totalCost":1.5}],"totals":{"totalTokens":5,"totalCost":1.5}}'
+  exit 0
+fi
+echo 'daily must not be called when claude daily works' >&2
+exit 3
+`
+	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o755)) //nolint:gosec // test fixture must be executable
+	cfgPath := writeBinaryConfig(t, tmpDir, binPath)
+
+	savedCfgFile := cfgFile
+	t.Cleanup(func() {
+		cfgFile = savedCfgFile
+		RootCmd.SetArgs(nil)
+		RootCmd.SetOut(nil)
+	})
+
+	var out bytes.Buffer
+	RootCmd.SetOut(&out)
+	RootCmd.SetArgs([]string{"doctor", "--config", cfgPath})
+	require.NoError(t, RootCmd.Execute())
+
+	assert.Contains(t, out.String(), "Report: ccusage claude daily --json (Claude Code only)")
+	assert.Contains(t, out.String(), "All checks passed!")
+}

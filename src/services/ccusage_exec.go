@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -101,16 +102,100 @@ func isPathKey(key string) bool {
 	return key == "PATH"
 }
 
-// runCCUsage executes `ccusage daily --json` at resolvedPath with an
-// environment derived from baseEnv (see ccusageCommandEnv).
-func runCCUsage(ctx context.Context, resolvedPath string, baseEnv []string) ([]byte, error) {
+// reportMode is the ccusage command used for the daily report.
+type reportMode int
+
+const (
+	// reportUnknown means the command hasn't been detected yet.
+	reportUnknown reportMode = iota
+	// reportClaudeDaily is `ccusage claude daily --json` (ccusage v19+). On
+	// those versions plain `ccusage daily` is a unified report that adds up
+	// every coding agent (Codex, Gemini, ...), so the claude subcommand is the
+	// only Claude Code-only report.
+	reportClaudeDaily
+	// reportLegacyDaily is `ccusage daily --json`, used only when ccusage has
+	// no claude subcommand (v18 and earlier), where daily is Claude-only.
+	reportLegacyDaily
+)
+
+func (m reportMode) args() []string {
+	switch m {
+	case reportClaudeDaily:
+		return []string{"claude", "daily", "--json"}
+	case reportLegacyDaily:
+		return []string{"daily", "--json"}
+	default:
+		return nil
+	}
+}
+
+func (m reportMode) String() string {
+	if m == reportUnknown {
+		return "not detected yet"
+	}
+	return "ccusage " + strings.Join(m.args(), " ")
+}
+
+// unknownClaudeCommand matches ccusage's error for a missing claude
+// subcommand, e.g. v17's "Error: Command not found: claude".
+var unknownClaudeCommand = regexp.MustCompile(`(?i)(command not found|unknown (sub)?command)\W+claude\b`)
+
+// isUnknownClaudeCommand reports whether err means this ccusage has no
+// claude subcommand. Anything else (timeouts, a missing node) must not
+// trigger the fallback, or a transient failure on v19+ would switch to the
+// all-agents report.
+func isUnknownClaudeCommand(err error) bool {
+	var cmdErr *CommandError
+	return errors.As(err, &cmdErr) && unknownClaudeCommand.MatchString(cmdErr.Stderr)
+}
+
+// runDailyReport runs the Claude Code-only daily report and returns the mode
+// that produced it. With mode == reportUnknown it detects the command: it
+// tries `ccusage claude daily` and falls back to `ccusage daily` only when
+// ccusage says the claude subcommand doesn't exist.
+func runDailyReport(ctx context.Context, resolvedPath string, baseEnv []string, mode reportMode) ([]byte, reportMode, error) {
+	if mode != reportUnknown {
+		output, err := runCCUsage(ctx, resolvedPath, baseEnv, mode.args())
+		return output, mode, err
+	}
+
+	output, err := runCCUsage(ctx, resolvedPath, baseEnv, reportClaudeDaily.args())
+	if err == nil {
+		return output, reportClaudeDaily, nil
+	}
+	if !isUnknownClaudeCommand(err) {
+		return output, reportUnknown, err
+	}
+
+	output, err = runCCUsage(ctx, resolvedPath, baseEnv, reportLegacyDaily.args())
+	if err != nil {
+		return output, reportUnknown, err
+	}
+	return output, reportLegacyDaily, nil
+}
+
+// reportCacheKey identifies the ccusage install a detected reportMode belongs
+// to: its resolved path plus the target file's modification time, so an
+// upgrade (which replaces the file) triggers detection again. Returns "" when
+// the file can't be read; callers then don't reuse a cached mode.
+func reportCacheKey(resolvedPath string) string {
+	info, err := os.Stat(resolvedPath)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%s|%d", resolvedPath, info.ModTime().UnixNano())
+}
+
+// runCCUsage executes ccusage at resolvedPath with args and an environment
+// derived from baseEnv (see ccusageCommandEnv).
+func runCCUsage(ctx context.Context, resolvedPath string, baseEnv, args []string) ([]byte, error) {
 	// Running a non-literal command is this app's purpose: resolvedPath is the
 	// user's own ccusage_path from their config file (resolved by
 	// ResolveCCUsagePath), so anyone who can change it can already run code as
-	// that user. The arguments are fixed and no shell is involved, so nothing
-	// can be injected. Reviewed audit finding; see PR #48.
+	// that user. args always come from reportMode's fixed lists and no shell is
+	// involved, so nothing can be injected. Reviewed audit finding; see PR #48.
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command
-	cmd := exec.CommandContext(ctx, resolvedPath, "daily", "--json")
+	cmd := exec.CommandContext(ctx, resolvedPath, args...)
 	cmd.Env = ccusageCommandEnv(resolvedPath, baseEnv)
 	output, err := cmd.Output()
 	if err != nil {
@@ -145,7 +230,7 @@ func ProbeCCUsage(configured, pathValue string, timeout time.Duration) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	output, err := runCCUsage(ctx, resolved, base)
+	output, _, err := runDailyReport(ctx, resolved, base, reportUnknown)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("ccusage timed out after %s", timeout)

@@ -301,7 +301,7 @@ make check
 
 1. Ensure `ccusage` is installed and in your PATH
 2. Check the configuration file for the correct path
-3. Test manually: `ccusage daily --json`
+3. Test manually: `ccusage claude daily --json` (ccusage v19+) or `ccusage daily --json` (v18 and earlier). `cc-dailyuse-bar doctor` shows which one the app uses.
 
 If ccusage is completely unavailable, the app will show `CC ⚪️ Unknown`
 
@@ -322,7 +322,8 @@ The application shows different indicators based on data availability:
 **Testing Status**:
 ```bash
 # Test if ccusage works (should show Green $0.00 or actual usage)
-ccusage daily --json
+ccusage claude daily --json   # ccusage v19+ (plain `daily` there covers all agents)
+ccusage daily --json          # ccusage v18 and earlier
 
 # Test what happens when ccusage fails (should show Unknown)
 # Temporarily set an invalid `ccusage_path` in your config file, then rerun:

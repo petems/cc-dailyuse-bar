@@ -252,7 +252,7 @@ func TestRunCCUsage_InheritedInterpreterWins(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "ccfakenode"), []byte("#!/bin/sh\necho fallback\n"), 0o755)) //nolint:gosec // test fixture must be executable
 	require.NoError(t, os.WriteFile(filepath.Join(userDir, "ccfakenode"), []byte("#!/bin/sh\necho user\n"), 0o755))    //nolint:gosec // test fixture must be executable
 
-	out, err := runCCUsage(t.Context(), ccusage, []string{"PATH=" + userDir + ":" + LaunchServicesPath})
+	out, err := runCCUsage(t.Context(), ccusage, []string{"PATH=" + userDir + ":" + LaunchServicesPath}, reportLegacyDaily.args())
 	require.NoError(t, err)
 	assert.Equal(t, "user", strings.TrimSpace(string(out)))
 }
@@ -307,7 +307,7 @@ func TestRunCCUsage_EmptyComponentFindsInterpreterInCwd(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(cwd, "ccfakenode"), []byte("#!/bin/sh\necho from-cwd\n"), 0o755)) //nolint:gosec // test fixture must be executable
 	t.Chdir(cwd)
 
-	out, err := runCCUsage(t.Context(), ccusage, []string{"PATH=:" + LaunchServicesPath})
+	out, err := runCCUsage(t.Context(), ccusage, []string{"PATH=:" + LaunchServicesPath}, reportLegacyDaily.args())
 	require.NoError(t, err)
 	assert.Equal(t, "from-cwd", strings.TrimSpace(string(out)))
 }

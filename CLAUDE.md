@@ -93,7 +93,7 @@ Key configuration fields:
 
 ## Integration with ccusage
 
-The application depends on the `ccusage` binary being installed and accessible. It expects JSON output from `ccusage daily --json` with the structure:
+The application depends on the `ccusage` binary being installed and accessible. It runs `ccusage claude daily --json` (ccusage v19+), falling back to `ccusage daily --json` only when ccusage reports that the `claude` subcommand doesn't exist (v18 and earlier). On v19+, plain `ccusage daily` adds up every coding agent (Codex, Gemini, ...), so it must not be used there. The detected command is cached per binary (path + modification time) and shown by `doctor`. A bare `[]` (no usage data at all) counts as $0.00. Both commands return JSON with the structure:
 ```json
 {
   "daily": [{"date": "2023-XX-XX", "totalTokens": X, "totalCost": X.XX}],
