@@ -98,7 +98,12 @@ func NewUsageService(config *models.Config) *UsageService {
 
 // CCUsageOutput represents the JSON structure returned by ccusage
 type CCUsageOutput struct {
+	// Date is the row's day (YYYY-MM-DD). ccusage up to v19 and the focused
+	// `ccusage claude daily` report use "date"; the unified `ccusage daily`
+	// report in v20+ uses "period". parseCCUsageResponse copies Period into
+	// Date so the rest of the code only reads Date.
 	Date        string  `json:"date"`
+	Period      string  `json:"period,omitempty"`
 	TotalTokens int     `json:"totalTokens"`
 	TotalCost   float64 `json:"totalCost"`
 }
@@ -472,6 +477,21 @@ func parseCCUsageResponse(output []byte) (*CCUsageResponse, error) {
 	// ($0.00). An empty array is fine and does mean no usage.
 	if response.Daily == nil {
 		return nil, errors.New(`ccusage JSON output is missing the "daily" field`)
+	}
+	// Every row must carry a recognisable day. Otherwise a format change in
+	// ccusage would mean no row ever matches today, and real spend would be
+	// reported as a healthy $0.00 day instead of an error.
+	for i := range response.Daily {
+		row := &response.Daily[i]
+		if row.Date == "" {
+			row.Date = row.Period
+		}
+		if row.Date == "" {
+			return nil, fmt.Errorf(`ccusage daily row %d has neither a "date" nor a "period" field; unsupported ccusage output format`, i)
+		}
+		if _, err := time.Parse("2006-01-02", row.Date); err != nil {
+			return nil, fmt.Errorf("ccusage daily row %d has date %q, expected YYYY-MM-DD; unsupported ccusage output format", i, row.Date)
+		}
 	}
 	return &response, nil
 }
