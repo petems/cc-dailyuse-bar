@@ -25,9 +25,14 @@ func NewUsageState() *UsageState {
 	}
 }
 
-// UpdateStatus calculates and updates the alert status based on cost thresholds
+// UpdateStatus calculates and updates the alert status based on cost thresholds.
+// Zero (or negative) cost is always Green, so a day with no usage yet stays
+// Green even with yellow_threshold: 0, which then means "yellow from the
+// first cent".
 func (u *UsageState) UpdateStatus(yellowThreshold, redThreshold float64) {
 	switch {
+	case u.DailyCost <= 0:
+		u.Status = Green
 	case u.DailyCost >= redThreshold:
 		u.Status = Red
 	case u.DailyCost >= yellowThreshold:

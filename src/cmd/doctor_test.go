@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -100,4 +101,35 @@ func TestDoctorCmd_BinaryNotExecutable(t *testing.T) {
 	// exec.LookPath rejects non-executable absolute paths with "not found";
 	// the explicit mode-bits check in doctor.go is a defense-in-depth fallback.
 	assert.Contains(t, err.Error(), "binary")
+}
+
+// A day with no usage yet is a normal state ($0.00), so doctor must pass
+// rather than report a connectivity failure (issue #49).
+func TestDoctorCmd_NoDataForTodayPasses(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture is POSIX-only")
+	}
+
+	tmpDir := t.TempDir()
+	binPath := filepath.Join(tmpDir, "ccusage")
+	script := `#!/bin/sh
+echo '{"daily":[{"date":"2020-01-01","totalTokens":5,"totalCost":1.5}],"totals":{"totalTokens":5,"totalCost":1.5}}'
+`
+	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o755)) //nolint:gosec // test fixture must be executable
+	cfgPath := writeBinaryConfig(t, tmpDir, binPath)
+
+	savedCfgFile := cfgFile
+	t.Cleanup(func() {
+		cfgFile = savedCfgFile
+		RootCmd.SetArgs(nil)
+		RootCmd.SetOut(nil)
+	})
+
+	var out bytes.Buffer
+	RootCmd.SetOut(&out)
+	RootCmd.SetArgs([]string{"doctor", "--config", cfgPath})
+	require.NoError(t, RootCmd.Execute())
+
+	assert.Contains(t, out.String(), "no usage recorded today yet")
+	assert.Contains(t, out.String(), "All checks passed!")
 }

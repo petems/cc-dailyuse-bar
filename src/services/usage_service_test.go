@@ -852,7 +852,7 @@ func TestUsageService_NoDataForTodayNotOverwritten(t *testing.T) {
 	service.ccusagePath = scriptPath
 
 	state, err := service.updateWithRetry(1)
-	require.Error(t, err) // signals "no data for today"
+	require.NoError(t, err) // no data for today is a valid $0.00 state, not a failure
 
 	assert.True(t, state.IsAvailable)
 	assert.Equal(t, models.Green, state.Status)
@@ -964,11 +964,17 @@ echo '` + string(jsonData) + `'`
 
 	state, err := service.updateWithRetry(1)
 
-	require.Error(t, err)
+	require.NoError(t, err)
 	assert.True(t, state.IsAvailable)
 	assert.Equal(t, 0, state.DailyCount)
 	assert.Equal(t, 0.0, state.DailyCost)
 	assert.Equal(t, models.Green, state.Status)
+
+	// The cached read path must agree with the fresh one.
+	cached, err := service.GetDailyUsage()
+	require.NoError(t, err)
+	assert.True(t, cached.IsAvailable)
+	assert.Equal(t, models.Green, cached.Status)
 }
 
 func TestUsageService_UpdateWithRetry_ZeroValues(t *testing.T) {
@@ -1149,8 +1155,7 @@ echo '` + string(jsonData) + `'`
 	state, err := service.UpdateUsage()
 
 	// Assert - Should show $0.00 for no data today, not Unknown
-	assert.Error(t, err) // Should return error indicating no data for today
-	assert.Contains(t, err.Error(), "no data for today")
+	require.NoError(t, err) // ccusage worked; no usage today is not a failure
 	assert.Equal(t, 0, state.DailyCount)
 	assert.Equal(t, 0.0, state.DailyCost)
 	assert.True(t, state.IsAvailable)                // ccusage works, just no data for today
@@ -1173,4 +1178,101 @@ func TestUsageService_DataUnavailable(t *testing.T) {
 	assert.Equal(t, 0.0, state.DailyCost)
 	assert.False(t, state.IsAvailable)            // ccusage itself is unavailable
 	assert.Equal(t, models.Unknown, state.Status) // Should be Unknown
+}
+
+func TestParseCCUsageResponse_DailyField(t *testing.T) {
+	_, err := parseCCUsageResponse([]byte(`{"totals":{"totalTokens":0,"totalCost":0}}`))
+	assert.ErrorContains(t, err, `missing the "daily" field`)
+
+	_, err = parseCCUsageResponse([]byte(`{"daily":null}`))
+	assert.ErrorContains(t, err, `missing the "daily" field`)
+
+	resp, err := parseCCUsageResponse([]byte(`{"daily":[]}`))
+	require.NoError(t, err)
+	assert.Empty(t, resp.Daily)
+}
+
+// A schema mismatch must surface as Unknown, not as a healthy $0.00 day.
+func TestUsageService_MissingDailyFieldIsUnknown(t *testing.T) {
+	service := newTestUsageService()
+	scriptPath := filepath.Join(t.TempDir(), "ccusage")
+	require.NoError(t, os.WriteFile(scriptPath,
+		[]byte("#!/bin/sh\necho '{\"totals\":{\"totalTokens\":0,\"totalCost\":0}}'\n"), 0o755)) //nolint:gosec // test fixture must be executable
+	service.ccusagePath = scriptPath
+
+	state, err := service.UpdateUsage()
+	require.Error(t, err)
+	assert.False(t, state.IsAvailable)
+	assert.Equal(t, models.Unknown, state.Status)
+}
+
+func TestParseCCUsageResponse_RowDates(t *testing.T) {
+	// v20+ unified report: "period" instead of "date".
+	resp, err := parseCCUsageResponse([]byte(`{"daily":[{"agent":"all","period":"2026-04-21","totalTokens":3500,"totalCost":0.5}]}`))
+	require.NoError(t, err)
+	require.Len(t, resp.Daily, 1)
+	assert.Equal(t, "2026-04-21", resp.Daily[0].Date)
+
+	// v17-style "date" still works.
+	resp, err = parseCCUsageResponse([]byte(`{"daily":[{"date":"2026-04-21","totalTokens":1,"totalCost":0.1}]}`))
+	require.NoError(t, err)
+	assert.Equal(t, "2026-04-21", resp.Daily[0].Date)
+
+	// A row keyed by something else is an unsupported format, not "no data".
+	_, err = parseCCUsageResponse([]byte(`{"daily":[{"day":"2026-04-21","totalTokens":1,"totalCost":0.1}]}`))
+	assert.ErrorContains(t, err, "unsupported ccusage output format")
+
+	// A non-day period (e.g. a month) is rejected too.
+	_, err = parseCCUsageResponse([]byte(`{"daily":[{"period":"2026-04","totalTokens":1,"totalCost":0.1}]}`))
+	assert.ErrorContains(t, err, "expected YYYY-MM-DD")
+}
+
+func writeCCUsageScript(t *testing.T, body string) string {
+	t.Helper()
+	scriptPath := filepath.Join(t.TempDir(), "ccusage")
+	require.NoError(t, os.WriteFile(scriptPath, []byte("#!/bin/sh\necho '"+body+"'\n"), 0o755)) //nolint:gosec // test fixture must be executable
+	return scriptPath
+}
+
+// ccusage v20+ reports today's spend under "period". It must be picked up,
+// not reported as a $0.00 day.
+func TestUsageService_PeriodRowForToday(t *testing.T) {
+	today := time.Now().Format("2006-01-02")
+	service := newTestUsageService()
+	service.ccusagePath = writeCCUsageScript(t,
+		`{"daily":[{"agent":"all","period":"`+today+`","totalTokens":4200,"totalCost":15.5}],"totals":{"totalTokens":4200,"totalCost":15.5}}`)
+
+	state, err := service.UpdateUsage()
+	require.NoError(t, err)
+	assert.True(t, state.IsAvailable)
+	assert.Equal(t, 15.5, state.DailyCost)
+	assert.Equal(t, 4200, state.DailyCount)
+	assert.Equal(t, models.Yellow, state.Status) // default thresholds 10/20
+}
+
+// A valid v20 report with no row for today is still a $0.00 day.
+func TestUsageService_PeriodRowsWithoutToday(t *testing.T) {
+	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	service := newTestUsageService()
+	service.ccusagePath = writeCCUsageScript(t,
+		`{"daily":[{"agent":"all","period":"`+yesterday+`","totalTokens":10,"totalCost":2.5}],"totals":{"totalTokens":10,"totalCost":2.5}}`)
+
+	state, err := service.UpdateUsage()
+	require.NoError(t, err)
+	assert.True(t, state.IsAvailable)
+	assert.Equal(t, 0.0, state.DailyCost)
+	assert.Equal(t, models.Green, state.Status)
+}
+
+// Rows with an unrecognised date key must surface as Unknown with an error.
+func TestUsageService_UnsupportedRowFormatIsUnknown(t *testing.T) {
+	service := newTestUsageService()
+	service.ccusagePath = writeCCUsageScript(t,
+		`{"daily":[{"day":"2026-04-21","totalTokens":10,"totalCost":2.5}],"totals":{"totalTokens":10,"totalCost":2.5}}`)
+
+	state, err := service.UpdateUsage()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported ccusage output format")
+	assert.False(t, state.IsAvailable)
+	assert.Equal(t, models.Unknown, state.Status)
 }

@@ -42,6 +42,8 @@ func TestUsageState_UpdateStatus(t *testing.T) {
 		{"above red", 15.0, 5.0, 10.0, Red},
 		{"zero cost", 0.0, 5.0, 10.0, Green},
 		{"negative cost", -1.0, 5.0, 10.0, Green},
+		{"zero cost with zero yellow threshold", 0.0, 0.0, 10.0, Green},
+		{"small cost with zero yellow threshold", 0.01, 0.0, 10.0, Yellow},
 	}
 
 	for _, tt := range tests {

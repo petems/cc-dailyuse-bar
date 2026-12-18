@@ -98,6 +98,8 @@ var doctorCmd = &cobra.Command{
 		if state.Status == models.Unknown && !state.IsAvailable {
 			fmt.Fprintln(cmd.OutOrStdout(), "Connectivity: Data unavailable (API returned no data)")
 			hasWarnings = true
+		} else if state.DailyCost == 0 && state.DailyCount == 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "Connectivity: Success! (no usage recorded today yet)")
 		} else {
 			fmt.Fprintf(cmd.OutOrStdout(), "Connectivity: Success! (Cost: $%.2f, Count: %d)\n", state.DailyCost, state.DailyCount)
 		}

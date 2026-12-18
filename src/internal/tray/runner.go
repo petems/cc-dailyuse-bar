@@ -110,16 +110,21 @@ func (tr *Runner) onReady() {
 // update (nil on success); when ccusage itself failed, its stderr is shown
 // so the cause stays visible on every poll, not only the first update.
 func (tr *Runner) updateUIFromState(state *models.UsageState, err error) {
+	title, items := tr.displayForState(state, err)
+	systray.SetTitle(title)
+	tr.updateMenuItems(items)
+}
+
+// displayForState returns the tray title and menu lines for state, where err
+// is the error from the same update (nil on success). Kept free of systray
+// calls so it can be unit tested.
+func (tr *Runner) displayForState(state *models.UsageState, err error) (string, []string) {
 	if state == nil {
-		systray.SetTitle("CC Error")
-		tr.updateMenuItems([]string{"❌ No data available"})
-		return
+		return "CC Error", []string{"❌ No data available"}
 	}
 
 	if !state.IsAvailable {
-		systray.SetTitle("CC ⚪️ Unknown")
-		tr.updateMenuItems([]string{unavailableMenuText(err)})
-		return
+		return "CC ⚪️ Unknown", []string{unavailableMenuText(err)}
 	}
 
 	// Recompute status from thresholds before reading it — otherwise a stale
@@ -127,31 +132,30 @@ func (tr *Runner) updateUIFromState(state *models.UsageState, err error) {
 	state.UpdateStatus(tr.config.YellowThreshold, tr.config.RedThreshold)
 	emoji := tr.emojiForStatus(state.Status)
 
-	// Update compact title
-	systray.SetTitle(fmt.Sprintf("CC %s $%.2f", emoji, state.DailyCost))
-
-	// Update detailed menu items
-	detailedInfo := []string{
+	return fmt.Sprintf("CC %s $%.2f", emoji, state.DailyCost), []string{
 		fmt.Sprintf("💰 Daily Cost: $%.2f", state.DailyCost),
 		fmt.Sprintf("🎯 API Calls: %d", state.DailyCount),
 		fmt.Sprintf("📅 Last Update: %s", state.LastUpdate.Format("2006-01-02 15:04:05")),
 	}
-	tr.updateMenuItems(detailedInfo)
 }
 
 func (tr *Runner) updateStatus() {
 	// Force a fresh update from ccusage
-	usage, err := tr.usageService.UpdateUsage()
+	title, items := tr.displayForUpdate(tr.usageService.UpdateUsage())
+	systray.SetTitle(title)
+	tr.updateMenuItems(items)
+}
+
+// displayForUpdate maps the result of a forced UpdateUsage call to the tray
+// title and menu lines, logging when the update failed.
+func (tr *Runner) displayForUpdate(usage *models.UsageState, err error) (string, []string) {
 	if err != nil {
 		tr.logger.Error("Error getting usage data", map[string]interface{}{
 			"error": err.Error(),
 		})
-		systray.SetTitle("CC Error")
-		tr.updateMenuItems([]string{failureMenuText(err)})
-		return
+		return "CC Error", []string{failureMenuText(err)}
 	}
-
-	tr.updateUIFromState(usage, nil)
+	return tr.displayForState(usage, nil)
 }
 
 // maxMenuErrorLength keeps the error menu item readable in the macOS menu bar.
