@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -69,8 +70,8 @@ func (tr *Runner) onReady() {
 	tr.updateStatus()
 
 	// Use the service's polling mechanism
-	err := tr.usageService.StartPolling(tr.config.UpdateInterval, func(state *models.UsageState) {
-		tr.updateUIFromState(state)
+	err := tr.usageService.StartPolling(tr.config.UpdateInterval, func(state *models.UsageState, err error) {
+		tr.updateUIFromState(state, err)
 	})
 	if err != nil {
 		tr.logger.Warn("Failed to start polling, falling back to manual updates", map[string]interface{}{
@@ -105,7 +106,10 @@ func (tr *Runner) onReady() {
 	}()
 }
 
-func (tr *Runner) updateUIFromState(state *models.UsageState) {
+// updateUIFromState renders a polled state. err is the error from the same
+// update (nil on success); when ccusage itself failed, its stderr is shown
+// so the cause stays visible on every poll, not only the first update.
+func (tr *Runner) updateUIFromState(state *models.UsageState, err error) {
 	if state == nil {
 		systray.SetTitle("CC Error")
 		tr.updateMenuItems([]string{"❌ No data available"})
@@ -114,7 +118,7 @@ func (tr *Runner) updateUIFromState(state *models.UsageState) {
 
 	if !state.IsAvailable {
 		systray.SetTitle("CC ⚪️ Unknown")
-		tr.updateMenuItems([]string{"⚠️ Usage data unavailable"})
+		tr.updateMenuItems([]string{unavailableMenuText(err)})
 		return
 	}
 
@@ -143,11 +147,46 @@ func (tr *Runner) updateStatus() {
 			"error": err.Error(),
 		})
 		systray.SetTitle("CC Error")
-		tr.updateMenuItems([]string{"❌ Failed to fetch data"})
+		tr.updateMenuItems([]string{failureMenuText(err)})
 		return
 	}
 
-	tr.updateUIFromState(usage)
+	tr.updateUIFromState(usage, nil)
+}
+
+// maxMenuErrorLength keeps the error menu item readable in the macOS menu bar.
+const maxMenuErrorLength = 80
+
+// failureMenuText builds the menu line for a failed update. When ccusage ran
+// but exited non-zero, it shows the child's stderr (for example
+// "env: node: No such file or directory") so the cause is visible without
+// digging through logs.
+func failureMenuText(err error) string {
+	if text, ok := commandFailureText(err); ok {
+		return text
+	}
+	return "❌ Failed to fetch data"
+}
+
+// unavailableMenuText is the menu line for an unavailable polled state:
+// ccusage's stderr when the command failed, otherwise a generic message.
+func unavailableMenuText(err error) string {
+	if text, ok := commandFailureText(err); ok {
+		return text
+	}
+	return "⚠️ Usage data unavailable"
+}
+
+func commandFailureText(err error) (string, bool) {
+	var cmdErr *services.CommandError
+	if !errors.As(err, &cmdErr) {
+		return "", false
+	}
+	detail := []rune(cmdErr.Detail())
+	if len(detail) > maxMenuErrorLength {
+		detail = append(detail[:maxMenuErrorLength-1], '…')
+	}
+	return "❌ ccusage failed: " + string(detail), true
 }
 
 func (tr *Runner) updateMenuItems(info []string) {

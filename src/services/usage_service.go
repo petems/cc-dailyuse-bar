@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
+	"os"
 	"sync"
 	"time"
 
@@ -40,6 +40,11 @@ func realTicker(d time.Duration) (<-chan time.Time, func()) {
 	return t.C, t.Stop
 }
 
+// StateCallback receives the state from a polling tick or daily reset, along
+// with the error from that same update (nil on success). The tray uses the
+// error to show ccusage's stderr instead of a generic "unavailable".
+type StateCallback func(*models.UsageState, error)
+
 // UsageService implements Claude Code usage tracking via ccusage integration
 type UsageService struct {
 	lastQuery      time.Time
@@ -49,7 +54,7 @@ type UsageService struct {
 	stopPollTicker func() // stops the active polling ticker; nil when not polling
 	pollStopChan   chan struct{}
 	resetStopChan  chan struct{}
-	updateCallback func(*models.UsageState)
+	updateCallback StateCallback
 	// deliverSlot (capacity 1) is held while a state callback runs. Loops
 	// re-check their stop channel after acquiring it, and Stop*/StartPolling
 	// acquire it after closing that channel, so once a stop returns no retired
@@ -433,8 +438,10 @@ func (us *UsageService) executeCCUsage() ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), us.cmdTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, resolvedPath, "daily", "--json")
-	output, err := cmd.Output()
+	// Pass an augmented PATH so npm/Homebrew-installed ccusage (a Node script
+	// with `#!/usr/bin/env node`) can find node when the app was launched by
+	// LaunchServices with PATH=/usr/bin:/bin:/usr/sbin:/sbin.
+	output, err := runCCUsage(ctx, resolvedPath, os.Environ())
 	if err != nil {
 		// When the context deadline fires, Go kills the child with SIGKILL and
 		// surfaces a generic "signal: killed". Translate it so users see what
@@ -513,13 +520,14 @@ func (us *UsageService) sleepForRetry(attempt int) {
 }
 
 // StartPolling starts a configurable-interval polling timer that invokes
-// callback with the latest state on each tick (T030). Any previous polling
+// callback with the latest state, and the error from that update (nil on
+// success), on each tick (T030). Any previous polling
 // run is retired first; its callback is never invoked after StartPolling
 // returns (subject to the bounded drain described on StopPolling).
 //
 // Do not call StartPolling or StopPolling from inside the callback: the drain
 // would wait on the callback itself until callbackDrainTimeout expires.
-func (us *UsageService) StartPolling(intervalSeconds int, callback func(*models.UsageState)) error {
+func (us *UsageService) StartPolling(intervalSeconds int, callback StateCallback) error {
 	if intervalSeconds <= 0 {
 		return lib.ValidationError("polling interval must be positive")
 	}
@@ -608,7 +616,7 @@ func (us *UsageService) replaceStopChan(chPtr *chan struct{}) chan struct{} {
 // delivery slot, unless stopChan was closed first. getCallback runs inside
 // the slot so a callback unregistered by StopPolling is never picked up late.
 // Returns true if a callback ran.
-func (us *UsageService) deliver(stopChan <-chan struct{}, getCallback func() func(*models.UsageState), state *models.UsageState) bool {
+func (us *UsageService) deliver(stopChan <-chan struct{}, getCallback func() StateCallback, state *models.UsageState, err error) bool {
 	us.deliverSlot <- struct{}{}
 	defer func() { <-us.deliverSlot }()
 
@@ -620,7 +628,7 @@ func (us *UsageService) deliver(stopChan <-chan struct{}, getCallback func() fun
 	if callback == nil {
 		return false
 	}
-	callback(state)
+	callback(state, err)
 	return true
 }
 
@@ -654,13 +662,13 @@ func (us *UsageService) drainDeliveries(caller string) {
 
 // pollingLoop runs the polling loop in a goroutine. callback is bound to this
 // run; it is only invoked while stopChan is open.
-func (us *UsageService) pollingLoop(tickC <-chan time.Time, stopChan <-chan struct{}, callback func(*models.UsageState)) {
+func (us *UsageService) pollingLoop(tickC <-chan time.Time, stopChan <-chan struct{}, callback StateCallback) {
 	if tickC == nil {
 		us.logger.Error("Polling loop started without ticker")
 		return
 	}
 
-	boundCallback := func() func(*models.UsageState) { return callback }
+	boundCallback := func() StateCallback { return callback }
 
 	for {
 		select {
@@ -679,7 +687,7 @@ func (us *UsageService) pollingLoop(tickC <-chan time.Time, stopChan <-chan stru
 
 			// The refresh can take seconds; a stop may have landed meanwhile.
 			// deliver re-checks stopChan inside the delivery slot.
-			if callback != nil && !us.deliver(stopChan, boundCallback, state) && stopped(stopChan) {
+			if callback != nil && !us.deliver(stopChan, boundCallback, state, err) && stopped(stopChan) {
 				us.logger.Debug("Polling loop stopped before delivering result")
 				return
 			}
@@ -715,7 +723,7 @@ func (us *UsageService) StartDailyResetMonitor() {
 }
 
 // currentCallback returns the callback registered by StartPolling, if any.
-func (us *UsageService) currentCallback() func(*models.UsageState) {
+func (us *UsageService) currentCallback() StateCallback {
 	us.mutex.RLock()
 	defer us.mutex.RUnlock()
 	return us.updateCallback
@@ -747,8 +755,8 @@ func (us *UsageService) dailyResetLoop(tickC <-chan time.Time, stopTicker func()
 				} else {
 					us.logger.Info("Daily usage reset successfully")
 					if us.currentCallback() != nil {
-						state, _ := us.GetDailyUsage()
-						us.deliver(stopChan, us.currentCallback, state)
+						state, err := us.GetDailyUsage()
+						us.deliver(stopChan, us.currentCallback, state, err)
 					}
 				}
 				lastResetDay = now.Day()
