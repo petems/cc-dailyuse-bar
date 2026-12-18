@@ -1179,3 +1179,29 @@ func TestUsageService_DataUnavailable(t *testing.T) {
 	assert.False(t, state.IsAvailable)            // ccusage itself is unavailable
 	assert.Equal(t, models.Unknown, state.Status) // Should be Unknown
 }
+
+func TestParseCCUsageResponse_DailyField(t *testing.T) {
+	_, err := parseCCUsageResponse([]byte(`{"totals":{"totalTokens":0,"totalCost":0}}`))
+	assert.ErrorContains(t, err, `missing the "daily" field`)
+
+	_, err = parseCCUsageResponse([]byte(`{"daily":null}`))
+	assert.ErrorContains(t, err, `missing the "daily" field`)
+
+	resp, err := parseCCUsageResponse([]byte(`{"daily":[]}`))
+	require.NoError(t, err)
+	assert.Empty(t, resp.Daily)
+}
+
+// A schema mismatch must surface as Unknown, not as a healthy $0.00 day.
+func TestUsageService_MissingDailyFieldIsUnknown(t *testing.T) {
+	service := newTestUsageService()
+	scriptPath := filepath.Join(t.TempDir(), "ccusage")
+	require.NoError(t, os.WriteFile(scriptPath,
+		[]byte("#!/bin/sh\necho '{\"totals\":{\"totalTokens\":0,\"totalCost\":0}}'\n"), 0o755)) //nolint:gosec // test fixture must be executable
+	service.ccusagePath = scriptPath
+
+	state, err := service.UpdateUsage()
+	require.Error(t, err)
+	assert.False(t, state.IsAvailable)
+	assert.Equal(t, models.Unknown, state.Status)
+}

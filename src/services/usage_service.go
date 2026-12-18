@@ -467,6 +467,12 @@ func parseCCUsageResponse(output []byte) (*CCUsageResponse, error) {
 	if err := json.Unmarshal(output, &response); err != nil {
 		return nil, err
 	}
+	// A missing or null "daily" field means the output isn't the schema we
+	// expect. Treat it as an error so it isn't mistaken for "no usage today"
+	// ($0.00). An empty array is fine and does mean no usage.
+	if response.Daily == nil {
+		return nil, errors.New(`ccusage JSON output is missing the "daily" field`)
+	}
 	return &response, nil
 }
 

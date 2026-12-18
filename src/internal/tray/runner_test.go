@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -81,4 +83,54 @@ func TestUnavailableMenuText(t *testing.T) {
 	cmdErr := &services.CommandError{Err: errors.New("exit status 127"), Stderr: "env: node: No such file or directory"}
 	wrapped := lib.WrapError(cmdErr, lib.ErrCodeCCUsage, "ccusage command failed")
 	assert.Equal(t, "❌ ccusage failed: env: node: No such file or directory", unavailableMenuText(wrapped))
+}
+
+// writeFakeCCUsage writes an executable script that prints body as ccusage's
+// `daily --json` output.
+func writeFakeCCUsage(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ccusage")
+	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\necho '"+body+"'\n"), 0o755)) //nolint:gosec // test fixture must be executable
+	return path
+}
+
+// Regression test for #49: a day with no usage yet must render as green
+// $0.00, not "CC Error".
+func TestDisplayForUpdate_NoDataForToday(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture is POSIX-only")
+	}
+	config := models.ConfigDefaults()
+	config.CCUsagePath = writeFakeCCUsage(t,
+		`{"daily":[{"date":"2020-01-01","totalTokens":5,"totalCost":1.5}],"totals":{"totalTokens":5,"totalCost":1.5}}`)
+	runner := NewRunner(config, services.NewUsageService(config))
+
+	title, items := runner.displayForUpdate(runner.usageService.UpdateUsage())
+
+	assert.Equal(t, "CC 🟢 $0.00", title)
+	require.NotEmpty(t, items)
+	assert.Equal(t, "💰 Daily Cost: $0.00", items[0])
+}
+
+func TestDisplayForUpdate_Error(t *testing.T) {
+	runner := newTestRunner()
+	title, items := runner.displayForUpdate(nil, errors.New("boom"))
+	assert.Equal(t, "CC Error", title)
+	assert.Equal(t, []string{"❌ Failed to fetch data"}, items)
+}
+
+func TestDisplayForState_UnavailableAndNil(t *testing.T) {
+	runner := newTestRunner()
+
+	title, _ := runner.displayForState(nil, nil)
+	assert.Equal(t, "CC Error", title)
+
+	title, _ = runner.displayForState(&models.UsageState{IsAvailable: false}, nil)
+	assert.Equal(t, "CC ⚪️ Unknown", title)
+
+	// A polled failure caused by ccusage itself shows its stderr (from #48).
+	cmdErr := &services.CommandError{Err: errors.New("exit status 127"), Stderr: "env: node: No such file or directory"}
+	title, items := runner.displayForState(&models.UsageState{IsAvailable: false}, lib.WrapError(cmdErr, lib.ErrCodeCCUsage, "ccusage command failed"))
+	assert.Equal(t, "CC ⚪️ Unknown", title)
+	assert.Equal(t, []string{"❌ ccusage failed: env: node: No such file or directory"}, items)
 }
