@@ -27,7 +27,7 @@ func pathFromEnv(t *testing.T, env []string) string {
 	return found[0]
 }
 
-func TestCCUsageCommandEnv_PrependsBinaryDirAndDedupes(t *testing.T) {
+func TestCCUsageCommandEnv_AppendsFallbacksAndDedupes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX path layout")
 	}
@@ -41,12 +41,11 @@ func TestCCUsageCommandEnv_PrependsBinaryDirAndDedupes(t *testing.T) {
 	assert.Contains(t, env, "HOME=/home/x")
 	assert.Contains(t, env, "FOO=bar")
 
+	// Inherited entries keep their order and precedence; fallbacks go last.
 	got := strings.Split(pathFromEnv(t, env), ":")
-	want := []string{"/opt/nvm/bin"}
+	want := []string{"/usr/bin", "/bin", "/opt/homebrew/bin", "/opt/nvm/bin"}
 	if runtime.GOOS == "darwin" {
-		want = append(want, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")
-	} else {
-		want = append(want, "/usr/bin", "/bin", "/opt/homebrew/bin")
+		want = append(want, "/usr/local/bin")
 	}
 	assert.Equal(t, want, got)
 }
@@ -144,7 +143,7 @@ func TestCCUsageCommandEnv_RelativeBinaryDirMadeAbsolute(t *testing.T) {
 	cwd, err := os.Getwd()
 	require.NoError(t, err)
 	env := ccusageCommandEnv(filepath.Join("bin", "ccusage"), []string{"PATH=/usr/bin"})
-	assert.Equal(t, filepath.Join(cwd, "bin")+":/usr/bin", pathFromEnv(t, env))
+	assert.Equal(t, "/usr/bin:"+filepath.Join(cwd, "bin"), pathFromEnv(t, env))
 }
 
 // doctor must resolve a bare ccusage name the way the app would under the
@@ -235,4 +234,39 @@ func TestStartPolling_CallbackReceivesCommandError(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("polling callback not called")
 	}
+}
+
+// A node on the inherited PATH (e.g. from nvm) must win over a node sitting
+// next to ccusage or in a Homebrew fallback dir.
+func TestRunCCUsage_InheritedInterpreterWins(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shebang scripts are POSIX-only")
+	}
+	binDir, userDir := t.TempDir(), t.TempDir()
+	orig := homebrewFallbackDirs
+	homebrewFallbackDirs = []string{binDir}
+	t.Cleanup(func() { homebrewFallbackDirs = orig })
+
+	ccusage := filepath.Join(binDir, "ccusage")
+	require.NoError(t, os.WriteFile(ccusage, []byte("#!/usr/bin/env ccfakenode\n"), 0o755))                            //nolint:gosec // test fixture must be executable
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "ccfakenode"), []byte("#!/bin/sh\necho fallback\n"), 0o755)) //nolint:gosec // test fixture must be executable
+	require.NoError(t, os.WriteFile(filepath.Join(userDir, "ccfakenode"), []byte("#!/bin/sh\necho user\n"), 0o755))    //nolint:gosec // test fixture must be executable
+
+	out, err := runCCUsage(t.Context(), ccusage, []string{"PATH=" + userDir + ":" + LaunchServicesPath})
+	require.NoError(t, err)
+	assert.Equal(t, "user", strings.TrimSpace(string(out)))
+}
+
+// A zero exit with output the poller can't parse must fail the probe, or
+// doctor would report "App launch: OK" while the tray shows Unknown.
+func TestProbeCCUsage_MalformedOutputFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture is POSIX-only")
+	}
+	ccusage := filepath.Join(t.TempDir(), "ccusage")
+	require.NoError(t, os.WriteFile(ccusage, []byte("#!/bin/sh\necho 'not json'\n"), 0o755)) //nolint:gosec // test fixture must be executable
+
+	err := ProbeCCUsage(ccusage, LaunchServicesPath, 10*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "can't parse")
 }

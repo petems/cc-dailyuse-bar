@@ -43,10 +43,12 @@ func (e *CommandError) Detail() string {
 }
 
 // ccusageCommandEnv returns base with PATH augmented so that script shebangs
-// such as `#!/usr/bin/env node` work under a stripped PATH. The resolved
-// binary's directory goes first (npm/Homebrew install node alongside it),
-// followed by the Homebrew dirs on macOS, then the inherited PATH entries.
-// Duplicates are removed, keeping the first occurrence.
+// such as `#!/usr/bin/env node` work under a stripped PATH. The inherited
+// PATH keeps precedence, so a node chosen by the user's version manager
+// (nvm, volta, mise) still wins. The resolved binary's directory (npm and
+// Homebrew install node alongside it) and, on macOS, the Homebrew dirs are
+// appended only as fallbacks. Duplicates are removed, keeping the first
+// occurrence.
 func ccusageCommandEnv(resolvedPath string, base []string) []string {
 	var extra []string
 	// Make the binary's dir absolute so a relative ccusage_path (resolved
@@ -72,7 +74,7 @@ func ccusageCommandEnv(resolvedPath string, base []string) []string {
 	sep := string(os.PathListSeparator)
 	seen := make(map[string]bool)
 	var dirs []string
-	for _, d := range append(extra, strings.Split(inherited, sep)...) {
+	for _, d := range append(strings.Split(inherited, sep), extra...) {
 		if d == "" || seen[d] {
 			continue
 		}
@@ -128,11 +130,19 @@ func ProbeCCUsage(configured, pathValue string, timeout time.Duration) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, err = runCCUsage(ctx, resolved, base)
-	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("ccusage timed out after %s", timeout)
+	output, err := runCCUsage(ctx, resolved, base)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("ccusage timed out after %s", timeout)
+		}
+		return err
 	}
-	return err
+	// A zero exit isn't enough: the app-selected ccusage may differ from the
+	// shell's and print output the poller can't use. Parse it the same way.
+	if _, err := parseCCUsageResponse(output); err != nil {
+		return fmt.Errorf("ccusage at %s printed output the app can't parse: %w", resolved, err)
+	}
+	return nil
 }
 
 // resolveCCUsagePathIn mirrors ResolveCCUsagePath, but searches pathValue
