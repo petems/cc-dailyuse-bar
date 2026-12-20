@@ -149,11 +149,43 @@ func isUnknownClaudeCommand(err error) bool {
 	return errors.As(err, &cmdErr) && unknownClaudeCommand.MatchString(cmdErr.Stderr)
 }
 
-// runDailyReport runs the Claude Code-only daily report and returns the mode
-// that produced it. With mode == reportUnknown it detects the command: it
-// tries `ccusage claude daily` and falls back to `ccusage daily` only when
-// ccusage says the claude subcommand doesn't exist.
-func runDailyReport(ctx context.Context, resolvedPath string, baseEnv []string, mode reportMode) ([]byte, reportMode, error) {
+// errInstallChanged is returned when the ccusage binary keeps changing while
+// the fallback report runs, so its output can't be trusted as Claude-only.
+var errInstallChanged = errors.New("ccusage was replaced while it was running (upgrade in progress?); will retry on the next refresh")
+
+// runDailyReport runs the Claude Code-only daily report. cachedMode is reused
+// only when cachedKey still matches the install (see reportCacheKey);
+// otherwise the command is detected again. It returns the output, the mode
+// that produced it and the install key that mode belongs to.
+//
+// `ccusage daily` is only Claude-only on the install it was chosen for. If the
+// binary changed while it ran (e.g. an upgrade to v19+, where plain daily
+// covers every agent), the output is discarded and the command re-detected.
+func runDailyReport(ctx context.Context, resolvedPath string, baseEnv []string, cachedMode reportMode, cachedKey string) ([]byte, reportMode, string, error) {
+	key := reportCacheKey(resolvedPath)
+	mode := reportUnknown
+	if key != "" && key == cachedKey {
+		mode = cachedMode
+	}
+
+	output, used, err := runReportOnce(ctx, resolvedPath, baseEnv, mode)
+	if err != nil || used != reportLegacyDaily || reportCacheKey(resolvedPath) == key {
+		return output, used, key, err
+	}
+
+	// The install changed during the fallback run: detect again from scratch.
+	key = reportCacheKey(resolvedPath)
+	output, used, err = runReportOnce(ctx, resolvedPath, baseEnv, reportUnknown)
+	if err == nil && used == reportLegacyDaily && reportCacheKey(resolvedPath) != key {
+		return nil, reportUnknown, "", errInstallChanged
+	}
+	return output, used, key, err
+}
+
+// runReportOnce runs the report for mode. With mode == reportUnknown it
+// detects the command: it tries `ccusage claude daily` and falls back to
+// `ccusage daily` only when ccusage says the claude subcommand doesn't exist.
+func runReportOnce(ctx context.Context, resolvedPath string, baseEnv []string, mode reportMode) ([]byte, reportMode, error) {
 	if mode != reportUnknown {
 		output, err := runCCUsage(ctx, resolvedPath, baseEnv, mode.args())
 		return output, mode, err
@@ -230,7 +262,7 @@ func ProbeCCUsage(configured, pathValue string, timeout time.Duration) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	output, _, err := runDailyReport(ctx, resolved, base, reportUnknown)
+	output, _, _, err := runDailyReport(ctx, resolved, base, reportUnknown, "")
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("ccusage timed out after %s", timeout)

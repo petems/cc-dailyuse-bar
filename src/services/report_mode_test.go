@@ -204,3 +204,95 @@ func TestProbeCCUsage_UsesClaudeReportWithFallback(t *testing.T) {
 	require.NoError(t, ProbeCCUsage(f.path, LaunchServicesPath, 10*time.Second))
 	assert.Equal(t, []string{"claude daily --json", "daily --json"}, f.calls(t))
 }
+
+// writeVersion writes a fake ccusage version to path. If next is non-empty,
+// the `daily` branch atomically renames next over self before answering,
+// which simulates ccusage being upgraded while that run is in progress. The
+// running shell keeps its open file, like a real upgrade.
+func writeVersion(t *testing.T, path, self, log, claudeBranch, dailyBranch, next string, mtime time.Time) {
+	t.Helper()
+	upgrade := ""
+	if next != "" {
+		upgrade = fmt.Sprintf(`if [ -f %q ]; then mv %q %q; fi`, next, next, self)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$*" >> %q
+if [ "$1" = "claude" ]; then
+%s
+fi
+%s
+%s
+`, log, claudeBranch, upgrade, dailyBranch)
+	require.NoError(t, os.WriteFile(path, []byte(script), 0o755)) //nolint:gosec // test fixture must be executable
+	require.NoError(t, os.Chtimes(path, mtime, mtime))
+}
+
+// v17 is installed; ccusage is upgraded to v20 while the fallback `daily`
+// is running, so that run prints the all-agents total. It must be discarded
+// and the Claude-only report used instead (CodeRabbit review on #52).
+func TestUpdateUsage_UpgradeDuringFallbackIsDiscarded(t *testing.T) {
+	f := newFakeCCUsage(t, unknownClaudeV17, `echo unused`)
+	next := f.path + ".next"
+	base := time.Now().Add(-time.Hour)
+	writeVersion(t, next, f.path, f.log, fmt.Sprintf("echo '%s'; exit 0", todayRow(2.0)), fmt.Sprintf("echo '%s'", todayPeriodRow(99.0)), "", base.Add(time.Minute))
+	writeVersion(t, f.path, f.path, f.log, unknownClaudeV17, fmt.Sprintf("echo '%s'", todayPeriodRow(99.0)), next, base)
+
+	service := serviceFor(f.path)
+	state, err := service.UpdateUsage()
+	require.NoError(t, err)
+	assert.Equal(t, 2.0, state.DailyCost, "all-agents output from the upgraded binary must not be used")
+	assert.Equal(t, "ccusage claude daily --json", service.ReportCommand())
+	assert.Equal(t, []string{"claude daily --json", "daily --json", "claude daily --json"}, f.calls(t))
+}
+
+// Same race with a remembered fallback: a later refresh reuses `daily`, the
+// upgrade lands during that run, and the output must still be discarded.
+func TestUpdateUsage_UpgradeDuringCachedFallbackIsDiscarded(t *testing.T) {
+	f := newFakeCCUsage(t, unknownClaudeV17, `echo unused`)
+	next := f.path + ".next"
+	base := time.Now().Add(-time.Hour)
+	writeVersion(t, f.path, f.path, f.log, unknownClaudeV17, fmt.Sprintf("echo '%s'", todayPeriodRow(99.0)), next, base)
+
+	service := serviceFor(f.path)
+	_, err := service.UpdateUsage() // no upgrade pending yet: detects the fallback
+	require.NoError(t, err)
+	require.Equal(t, "ccusage daily --json", service.ReportCommand())
+
+	writeVersion(t, next, f.path, f.log, fmt.Sprintf("echo '%s'; exit 0", todayRow(3.0)), fmt.Sprintf("echo '%s'", todayPeriodRow(99.0)), "", base.Add(time.Minute))
+	service.lastQuery = time.Time{}
+	state, err := service.UpdateUsage()
+	require.NoError(t, err)
+	assert.Equal(t, 3.0, state.DailyCost)
+	assert.Equal(t, "ccusage claude daily --json", service.ReportCommand())
+	assert.Equal(t, []string{"claude daily --json", "daily --json", "daily --json", "claude daily --json"}, f.calls(t))
+}
+
+// If the binary keeps changing under the fallback, give up for this refresh
+// instead of trusting either output, and remember nothing.
+func TestUpdateUsage_InstallKeepsChangingIsAnError(t *testing.T) {
+	f := newFakeCCUsage(t, unknownClaudeV17, `echo unused`)
+	b, c := f.path+".b", f.path+".c"
+	base := time.Now().Add(-time.Hour)
+	daily := fmt.Sprintf("echo '%s'", todayRow(5.0))
+	writeVersion(t, c, f.path, f.log, unknownClaudeV17, daily, "", base.Add(2*time.Minute))
+	writeVersion(t, b, f.path, f.log, unknownClaudeV17, daily, c, base.Add(time.Minute))
+	writeVersion(t, f.path, f.path, f.log, unknownClaudeV17, daily, b, base)
+
+	service := serviceFor(f.path)
+	_, err := service.UpdateUsage()
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errInstallChanged)
+	assert.Equal(t, "not detected yet", service.ReportCommand())
+}
+
+// doctor's probe has the same protection.
+func TestProbeCCUsage_UpgradeDuringFallbackIsDiscarded(t *testing.T) {
+	f := newFakeCCUsage(t, unknownClaudeV17, `echo unused`)
+	next := f.path + ".next"
+	base := time.Now().Add(-time.Hour)
+	writeVersion(t, next, f.path, f.log, fmt.Sprintf("echo '%s'; exit 0", todayRow(2.0)), `echo 'all-agents daily must not be trusted' >&2; exit 9`, "", base.Add(time.Minute))
+	writeVersion(t, f.path, f.path, f.log, unknownClaudeV17, fmt.Sprintf("echo '%s'", todayPeriodRow(99.0)), next, base)
+
+	require.NoError(t, ProbeCCUsage(f.path, LaunchServicesPath, 10*time.Second))
+	assert.Equal(t, []string{"claude daily --json", "daily --json", "claude daily --json"}, f.calls(t))
+}

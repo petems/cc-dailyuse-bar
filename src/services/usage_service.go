@@ -453,16 +453,10 @@ func (us *UsageService) executeCCUsage() ([]byte, error) {
 
 	// Reuse the detected report command while the same ccusage install is in
 	// place; otherwise detect it again (one extra process on ccusage <= v18).
-	key := reportCacheKey(resolvedPath)
-	mode := reportUnknown
-	if key != "" && key == us.reportKey {
-		mode = us.reportMode
-	}
-
 	// Pass an augmented PATH so npm/Homebrew-installed ccusage (a Node script
 	// with `#!/usr/bin/env node`) can find node when the app was launched by
 	// LaunchServices with PATH=/usr/bin:/bin:/usr/sbin:/sbin.
-	output, used, err := runDailyReport(ctx, resolvedPath, os.Environ(), mode)
+	output, used, key, err := runDailyReport(ctx, resolvedPath, os.Environ(), us.reportMode, us.reportKey)
 	if err == nil && (used != us.reportMode || key != us.reportKey) {
 		us.logger.Info("Using ccusage report command", map[string]interface{}{
 			"command": used.String(),
