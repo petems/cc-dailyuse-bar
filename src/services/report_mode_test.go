@@ -250,8 +250,11 @@ func TestUpdateUsage_UpgradeDuringFallbackIsDiscarded(t *testing.T) {
 func TestUpdateUsage_UpgradeDuringCachedFallbackIsDiscarded(t *testing.T) {
 	f := newFakeCCUsage(t, unknownClaudeV17, `echo unused`)
 	next := f.path + ".next"
+	racing := f.path + ".racing" // present only while the simulated upgrade lands
 	base := time.Now().Add(-time.Hour)
-	writeVersion(t, f.path, f.path, f.log, unknownClaudeV17, fmt.Sprintf("echo '%s'", todayPeriodRow(99.0)), next, base)
+	// v17's daily is Claude-only; during the race the run sees v20's unified output.
+	daily := fmt.Sprintf("if [ -f %q ]; then echo '%s'; else echo '%s'; fi", racing, todayPeriodRow(99.0), todayRow(1.0))
+	writeVersion(t, f.path, f.path, f.log, unknownClaudeV17, daily, next, base)
 
 	service := serviceFor(f.path)
 	_, err := service.UpdateUsage() // no upgrade pending yet: detects the fallback
@@ -259,6 +262,7 @@ func TestUpdateUsage_UpgradeDuringCachedFallbackIsDiscarded(t *testing.T) {
 	require.Equal(t, "ccusage daily --json", service.ReportCommand())
 
 	writeVersion(t, next, f.path, f.log, fmt.Sprintf("echo '%s'; exit 0", todayRow(3.0)), fmt.Sprintf("echo '%s'", todayPeriodRow(99.0)), "", base.Add(time.Minute))
+	require.NoError(t, os.WriteFile(racing, nil, 0o600))
 	service.lastQuery = time.Time{}
 	state, err := service.UpdateUsage()
 	require.NoError(t, err)
@@ -267,22 +271,78 @@ func TestUpdateUsage_UpgradeDuringCachedFallbackIsDiscarded(t *testing.T) {
 	assert.Equal(t, []string{"claude daily --json", "daily --json", "daily --json", "claude daily --json"}, f.calls(t))
 }
 
-// If the binary keeps changing under the fallback, give up for this refresh
-// instead of trusting either output, and remember nothing.
-func TestUpdateUsage_InstallKeepsChangingIsAnError(t *testing.T) {
-	f := newFakeCCUsage(t, unknownClaudeV17, `echo unused`)
-	b, c := f.path+".b", f.path+".c"
-	base := time.Now().Add(-time.Hour)
-	daily := fmt.Sprintf("echo '%s'", todayRow(5.0))
-	writeVersion(t, c, f.path, f.log, unknownClaudeV17, daily, "", base.Add(2*time.Minute))
-	writeVersion(t, b, f.path, f.log, unknownClaudeV17, daily, c, base.Add(time.Minute))
-	writeVersion(t, f.path, f.path, f.log, unknownClaudeV17, daily, b, base)
-
+// A ccusage that has no claude subcommand but whose daily is the unified
+// report can't give a Claude-only total: error, and remember nothing.
+func TestUpdateUsage_UnifiedDailyWithoutClaudeIsAnError(t *testing.T) {
+	f := newFakeCCUsage(t, unknownClaudeV17, fmt.Sprintf("echo '%s'", todayPeriodRow(99.0)))
 	service := serviceFor(f.path)
+
 	_, err := service.UpdateUsage()
 	require.Error(t, err)
-	assert.ErrorIs(t, err, errInstallChanged)
+	assert.ErrorIs(t, err, errUnifiedLegacyReport)
 	assert.Equal(t, "not detected yet", service.ReportCommand())
+}
+
+// Codex review on #52: a version-manager shim or wrapper keeps the same path
+// and mtime while the ccusage behind it is upgraded from v17 to v20. After
+// the fallback was remembered, the next refresh's unified daily output must
+// be rejected by its shape and the claude report used instead.
+func TestUpdateUsage_UpgradeBehindUnchangedLauncher(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture is POSIX-only")
+	}
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls.log")
+	backend := filepath.Join(dir, "backend")
+	launcher := filepath.Join(dir, "ccusage")
+	base := time.Now().Add(-time.Hour)
+
+	// The launcher never changes: same path, same mtime.
+	writeVersion(t, launcher, launcher, log, ":", fmt.Sprintf("exec %q \"$@\"", backend), "", base)
+	// Backend v17: no claude subcommand, Claude-only daily.
+	writeVersion(t, backend, backend, filepath.Join(dir, "backend.log"), unknownClaudeV17, fmt.Sprintf("echo '%s'", todayRow(1.0)), "", base)
+
+	service := serviceFor(launcher)
+	state, err := service.UpdateUsage()
+	require.NoError(t, err)
+	require.Equal(t, 1.0, state.DailyCost)
+	require.Equal(t, "ccusage daily --json", service.ReportCommand())
+
+	// Upgrade the backend to v20 behind the unchanged launcher.
+	writeVersion(t, backend, backend, filepath.Join(dir, "backend.log"),
+		fmt.Sprintf("echo '%s'; exit 0", todayRow(2.0)), fmt.Sprintf("echo '%s'", todayPeriodRow(99.0)), "", base)
+	launcherInfo, err := os.Stat(launcher)
+	require.NoError(t, err)
+	require.Equal(t, base.Unix(), launcherInfo.ModTime().Unix(), "launcher must look unchanged")
+
+	service.lastQuery = time.Time{}
+	state, err = service.UpdateUsage()
+	require.NoError(t, err)
+	assert.Equal(t, 2.0, state.DailyCost, "unified all-agents output must not be shown as Claude Code spend")
+	assert.Equal(t, "ccusage claude daily --json", service.ReportCommand())
+}
+
+func TestIsUnifiedReport(t *testing.T) {
+	unified := []string{
+		`{"type":"daily","data":[{"date":"2026-05-16","costUSD":1}]}`,                      // v19 unified
+		`{"daily":[{"agent":"all","period":"2026-04-21","totalCost":1}],"totals":{}}`,      // v20 unified
+		`{"daily":[{"date":"2026-04-21","metadata":{"agents":["claude"]},"totalCost":1}]}`, // agent metadata
+		`{"daily":[{"date":"2026-04-21","agents":[{"agent":"claude"}],"totalCost":1}]}`,    // --by-agent rows
+	}
+	for _, out := range unified {
+		assert.True(t, isUnifiedReport([]byte(out)), out)
+	}
+
+	claudeOnly := []string{
+		`{"daily":[{"date":"2026-04-21","totalTokens":1,"totalCost":1}],"totals":{"totalCost":1}}`, // v17 daily / v19+ claude daily
+		`{"daily":[],"totals":{}}`,
+		`[]`,
+		`not json`,
+		``,
+	}
+	for _, out := range claudeOnly {
+		assert.False(t, isUnifiedReport([]byte(out)), out)
+	}
 }
 
 // doctor's probe has the same protection.

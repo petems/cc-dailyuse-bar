@@ -1,7 +1,9 @@
 package services
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -149,18 +151,21 @@ func isUnknownClaudeCommand(err error) bool {
 	return errors.As(err, &cmdErr) && unknownClaudeCommand.MatchString(cmdErr.Stderr)
 }
 
-// errInstallChanged is returned when the ccusage binary keeps changing while
-// the fallback report runs, so its output can't be trusted as Claude-only.
-var errInstallChanged = errors.New("ccusage was replaced while it was running (upgrade in progress?); will retry on the next refresh")
+// errUnifiedLegacyReport is returned when `ccusage daily` prints the unified
+// (all-agents) report even though ccusage has no claude subcommand, so no
+// Claude Code-only report is available from this install.
+var errUnifiedLegacyReport = errors.New("ccusage daily returned a multi-agent report but this ccusage has no 'claude' subcommand; can't get Claude Code-only usage")
 
 // runDailyReport runs the Claude Code-only daily report. cachedMode is reused
-// only when cachedKey still matches the install (see reportCacheKey);
-// otherwise the command is detected again. It returns the output, the mode
-// that produced it and the install key that mode belongs to.
+// only when cachedKey still matches the install (see reportCacheKey), purely
+// to save a process; otherwise the command is detected again. It returns the
+// output, the mode that produced it and the install key that mode belongs to.
 //
-// `ccusage daily` is only Claude-only on the install it was chosen for. If the
-// binary changed while it ran (e.g. an upgrade to v19+, where plain daily
-// covers every agent), the output is discarded and the command re-detected.
+// Correctness doesn't depend on the key: version-manager shims (volta, mise,
+// asdf) and wrapper scripts keep the same path and mtime while the ccusage
+// behind them changes. So every `ccusage daily` result is checked with
+// isUnifiedReport, and an all-agents report (ccusage v19+) is discarded and
+// the command re-detected.
 func runDailyReport(ctx context.Context, resolvedPath string, baseEnv []string, cachedMode reportMode, cachedKey string) ([]byte, reportMode, string, error) {
 	key := reportCacheKey(resolvedPath)
 	mode := reportUnknown
@@ -169,17 +174,50 @@ func runDailyReport(ctx context.Context, resolvedPath string, baseEnv []string, 
 	}
 
 	output, used, err := runReportOnce(ctx, resolvedPath, baseEnv, mode)
-	if err != nil || used != reportLegacyDaily || reportCacheKey(resolvedPath) == key {
+	if err != nil || used != reportLegacyDaily || !isUnifiedReport(output) {
 		return output, used, key, err
 	}
 
-	// The install changed during the fallback run: detect again from scratch.
+	// `daily` produced the all-agents report: ccusage was upgraded (possibly
+	// behind an unchanged shim, or mid-run). Detect again from scratch.
 	key = reportCacheKey(resolvedPath)
 	output, used, err = runReportOnce(ctx, resolvedPath, baseEnv, reportUnknown)
-	if err == nil && used == reportLegacyDaily && reportCacheKey(resolvedPath) != key {
-		return nil, reportUnknown, "", errInstallChanged
+	if err == nil && used == reportLegacyDaily && isUnifiedReport(output) {
+		return nil, reportUnknown, "", errUnifiedLegacyReport
 	}
 	return output, used, key, err
+}
+
+// isUnifiedReport reports whether output looks like ccusage v19+'s unified
+// daily report, which adds up every coding agent, rather than the Claude
+// Code-only report. v19's unified report is {"type":"daily","data":[...]};
+// v20's rows carry agent, metadata and period. The Claude-only report (from
+// `ccusage claude daily`, or `ccusage daily` on v18 and earlier) has none of
+// these. Output that isn't a JSON object is left to the parser to reject.
+func isUnifiedReport(output []byte) bool {
+	trimmed := bytes.TrimSpace(output)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var probe struct {
+		Type  json.RawMessage              `json:"type"`
+		Data  json.RawMessage              `json:"data"`
+		Daily []map[string]json.RawMessage `json:"daily"`
+	}
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return false
+	}
+	if probe.Type != nil || probe.Data != nil {
+		return true
+	}
+	for _, row := range probe.Daily {
+		for _, field := range []string{"agent", "agents", "metadata", "period"} {
+			if _, ok := row[field]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // runReportOnce runs the report for mode. With mode == reportUnknown it
