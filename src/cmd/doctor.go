@@ -104,6 +104,16 @@ var doctorCmd = &cobra.Command{
 			fmt.Fprintf(cmd.OutOrStdout(), "Connectivity: Success! (Cost: $%.2f, Count: %d)\n", state.DailyCost, state.DailyCount)
 		}
 
+		// 5. Report command — ccusage v19+ needs `ccusage claude daily` for a
+		// Claude Code-only total; older versions only have `ccusage daily`.
+		if usageService.ClaudeOnlyReport() {
+			fmt.Fprintf(cmd.OutOrStdout(), "Report: %s (Claude Code only)\n", usageService.ReportCommand())
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(),
+				"Report: %s (this ccusage has no 'claude' subcommand; on ccusage v18 and earlier\n"+
+					"        'daily' covers Claude Code only)\n", usageService.ReportCommand())
+		}
+
 		if hasWarnings {
 			fmt.Fprintln(cmd.OutOrStdout(), "\nSome checks had warnings.")
 		} else {
